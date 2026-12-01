@@ -462,13 +462,15 @@ impl ExcludedPaths {
     /// the parent's, recorded in `resolved`, so only the walk's start and symlinks cost
     /// a resolution; a walk that follows links must pass every directory it enters.
     ///
-    /// A set that holds only git's rules keeps no resolved spelling for a directory a
-    /// walk reaches under a root's spelling without passing a symlink: git's answer is
-    /// the same under both spellings there, so the walk pays neither a resolution nor a
-    /// record per directory. A symlink, and everything a walk reaches through one, is
-    /// still asked about under the spelling it resolves to; so is every directory a
-    /// worker of a parallel walk ([`ResolvedDirs::for_one_worker`]) reaches without
-    /// having entered its parent.
+    /// A set that holds only git's rules resolves only the start of a walk that lies
+    /// under a root's spelling. When the start resolves to the same root and the same
+    /// names below it, git's answer is the same under both spellings for every directory
+    /// the walk reaches without passing a symlink, so the walk pays neither a resolution
+    /// nor a record per directory. A start that lies behind a symlink (a watcher reports
+    /// a new directory under a link), a symlink inside the walk, and everything reached
+    /// through either are still asked about under the spelling they resolve to; so is
+    /// every directory a worker of a parallel walk ([`ResolvedDirs::for_one_worker`])
+    /// reaches without having entered its parent.
     pub fn prunes_walked_dir(
         &self,
         path: &Path,
@@ -487,12 +489,36 @@ impl ExcludedPaths {
         };
         let canonical = match (is_symlink, from_parent()) {
             (false, Some(canonical)) => canonical,
-            (false, None) if !resolved.partial && self.git_answers_alike(path) => return false,
+            (false, None) if !resolved.partial && self.git_answers_alike(path) => {
+                let Some(canonical) = self.resolved_apart(path, resolved) else { return false };
+                canonical
+            }
             _ => path.canonicalize().map(simplify_verbatim).unwrap_or_else(|_| path.to_path_buf()),
         };
         let excluded = canonical.as_path() != path && self.prunes(&canonical, is_symlink);
         resolved.dirs.insert(path.to_path_buf(), canonical);
         excluded
+    }
+
+    /// The resolved spelling of a directory a walk reaches under a root's spelling with no
+    /// recorded parent, or `None` when git answers for it as for the spelling the walk
+    /// arrives in. The first such directory a record sees is its walk's start: it is
+    /// resolved once, and when it lies under the same root with the same names below it,
+    /// so does every directory the walk reaches from it without passing a symlink.
+    fn resolved_apart(&self, path: &Path, resolved: &mut ResolvedDirs) -> Option<PathBuf> {
+        if resolved.start_alike == Some(true) {
+            return None;
+        }
+        let canonical = path.canonicalize().map(simplify_verbatim);
+        let canonical = canonical.unwrap_or_else(|_| path.to_path_buf());
+        if resolved.start_alike.is_none() {
+            let alike = self.git.as_deref().is_some_and(|git| git.places_alike(path, &canonical));
+            resolved.start_alike = Some(alike);
+            if alike {
+                return None;
+            }
+        }
+        Some(canonical)
     }
 
     /// Whether git's rules, the only thing this set holds, answer for the resolved
@@ -608,12 +634,15 @@ pub struct ResolvedDirs {
     /// the walk's directories: a directory whose parent it lacks may still lie below a
     /// symlink another worker passed.
     partial: bool,
+    /// Whether the walk's start, resolved once, lies under the same root with the same
+    /// names below it as the walk spells it; `None` until the record has seen it.
+    start_alike: Option<bool>,
 }
 
 impl ResolvedDirs {
     /// A record for one worker of a parallel walk.
     pub fn for_one_worker() -> Self {
-        Self { dirs: std::collections::HashMap::new(), partial: true }
+        Self { dirs: std::collections::HashMap::new(), partial: true, start_alike: None }
     }
 }
 
@@ -715,6 +744,17 @@ impl GitIgnored {
 
     fn has_rules(&self) -> bool {
         self.roots.iter().any(|root| root.rules.is_some())
+    }
+
+    /// Whether two spellings of one directory lie under the same innermost root with the
+    /// same names below it, so that the rules answer alike for them.
+    fn places_alike(&self, walked: &Path, resolved: &Path) -> bool {
+        let Some((root, depth)) = self.index.innermost(walked) else { return false };
+        let Some((other, other_depth)) = self.index.innermost(resolved) else { return false };
+        let below = component_names(names_past(walked, depth));
+        let other_below = component_names(names_past(resolved, other_depth));
+        let other_below: Vec<&String> = other_below.iter().collect();
+        root == other && self.index.same_names(&below, &other_below)
     }
 
     /// Whether every spelling of each root reaches each other root at or below it under
@@ -1998,6 +2038,25 @@ mod tests {
         assert_eq!(resolved.dirs.len(), 1);
     }
 
+    #[test]
+    fn a_walk_whose_start_resolves_alike_keeps_no_resolved_spelling() {
+        let top = absolute("git-walk-real");
+        std::fs::create_dir_all(top.join("CommonModules/M/Ext")).unwrap();
+        let rules = Arc::new(WorkTreeRules::new(&top, ".claude/\n".lines(), &[]));
+        let mut ignored = GitIgnored::default();
+        ignored.add_root(&top, Some((rules, Path::new(""))));
+        let excluded = ExcludedPaths::default().with_git_ignored(ignored);
+        let mut resolved = ResolvedDirs::default();
+
+        for dir in ["CommonModules", "CommonModules/M", "CommonModules/M/Ext"] {
+            assert!(!excluded.prunes_walked_dir(&top.join(dir), false, &mut resolved), "{dir}");
+        }
+        assert!(resolved.dirs.is_empty(), "a start spelled as it resolves needs no record");
+        assert_eq!(resolved.start_alike, Some(true));
+
+        std::fs::remove_dir_all(&top).unwrap();
+    }
+
     /// A set of git's rules over `roots`, each with its path relative to the top.
     #[cfg(unix)]
     fn git_ignored_at(rules: &Arc<WorkTreeRules>, roots: &[(PathBuf, &str)]) -> ExcludedPaths {
@@ -2074,6 +2133,34 @@ mod tests {
         assert!(excluded.prunes_walked_dir(&top.join("copy"), true, &mut resolved));
         assert!(!excluded.prunes_walked_dir(&top.join("output"), true, &mut resolved));
         assert!(excluded.prunes_walked_dir(&top.join("output/sub"), false, &mut resolved));
+        // A walk that starts behind the link, as a watcher's walk of a new directory does.
+        let output_sub = top.join("output/sub");
+        assert!(excluded.prunes_walked_dir(&output_sub, false, &mut ResolvedDirs::default()));
+
+        std::fs::remove_dir_all(&top).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_walk_that_starts_behind_a_symlink_asks_under_the_resolved_spelling() {
+        let top = absolute("git-symlink-start");
+        let _ = std::fs::remove_dir_all(&top);
+        std::fs::create_dir_all(top.join("kept/x/gen/deeper")).unwrap();
+        std::os::unix::fs::symlink(top.join("kept"), top.join("alias")).unwrap();
+        let rules = Arc::new(WorkTreeRules::new(&top, "/kept/x/gen/\n".lines(), &[]));
+        let excluded = git_ignored_at(&rules, &[(top.clone(), "")]);
+
+        // Reached through the link, `gen` is left out only under its resolved spelling.
+        let mut resolved = ResolvedDirs::default();
+        assert!(!excluded.prunes_walked_dir(&top.join("alias/x"), false, &mut resolved));
+        assert!(excluded.prunes_walked_dir(&top.join("alias/x/gen"), false, &mut resolved));
+        assert_eq!(resolved.dirs.len(), 2, "the walk keeps resolved spellings below its start");
+
+        // Started where the link points, the walk needs no resolved spelling.
+        let mut resolved = ResolvedDirs::default();
+        assert!(!excluded.prunes_walked_dir(&top.join("kept/x"), false, &mut resolved));
+        assert!(excluded.prunes_walked_dir(&top.join("kept/x/gen"), false, &mut resolved));
+        assert!(resolved.dirs.is_empty());
 
         std::fs::remove_dir_all(&top).unwrap();
     }
