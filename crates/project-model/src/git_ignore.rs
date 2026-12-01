@@ -102,16 +102,22 @@ fn common_dir(git_dir: &Path, sources: &mut Sources) -> PathBuf {
 }
 
 /// The rules of the work tree whose top is `top`. Rules read before are taken again while
-/// every file they came from is as it was; rules read from a file that had changed moments
-/// before, or that could not be read, are read again the next time.
+/// every file they came from is as it was; rules read from a worktree record that had
+/// changed moments before are read again the next time. When a file is there but cannot
+/// be read for a moment (one being rewritten, on Windows), the rules read last in full
+/// stand in for it rather than a project without them.
 fn rules_of(top: &Path, git_dir: &Path) -> Arc<WorkTreeRules> {
     let kept = READ.lock().unwrap_or_else(PoisonError::into_inner).get_mut(top).map(Read::take);
-    if let Some(kept) = kept.filter(|kept| kept.git_dir == git_dir && kept.is_current()) {
-        return kept.rules;
+    let kept = kept.filter(|kept| kept.git_dir == git_dir);
+    if let Some(kept) = kept.as_ref().filter(|kept| kept.is_current()) {
+        return kept.rules.clone();
     }
     let read_at = SystemTime::now();
     let mut sources = Sources::default();
     let rules = Arc::new(read_rules(top, git_dir, &mut sources));
+    if let Some(kept) = kept.filter(|_| sources.unreadable()) {
+        return kept.rules;
+    }
     let mut read = READ.lock().unwrap_or_else(PoisonError::into_inner);
     read.remove(top);
     if sources.settled(read_at) {
@@ -144,7 +150,7 @@ static TAKES: AtomicU64 = AtomicU64::new(0);
 #[derive(Clone)]
 struct Read {
     git_dir: PathBuf,
-    sources: Arc<[(PathBuf, Stamp)]>,
+    sources: Arc<[(PathBuf, Source)]>,
     rules: Arc<WorkTreeRules>,
     /// When the rules were last taken, by [`TAKES`].
     used: u64,
@@ -163,24 +169,58 @@ impl Read {
     }
 
     fn is_current(&self) -> bool {
-        self.sources.iter().all(|(path, stamp)| stamp.is_current(path))
+        self.sources.iter().all(|(path, source)| source.is_current(path))
     }
 }
 
-/// The state of every file one read of the rules depends on, each taken before the file
-/// is read: a change made while reading is seen the next time.
+/// What one read of the rules depends on in one file.
+#[derive(Clone, Debug)]
+enum Source {
+    /// The file's state by its metadata, taken before the file is read: a change made
+    /// while reading is seen the next time.
+    Stamp(Stamp),
+    /// The bytes of an ignore file, `None` when it is absent. An ignore file is small and
+    /// compared whole: rewritten with the same length and its old modification time put
+    /// back (a copy that keeps times, a restore), it shows no change in its metadata.
+    Bytes(Option<Vec<u8>>),
+}
+
+impl Source {
+    fn is_current(&self, path: &Path) -> bool {
+        match self {
+            Self::Stamp(stamp) => stamp.is_current(path),
+            Self::Bytes(kept) => match std::fs::read(path) {
+                Ok(now) => kept.as_deref() == Some(now.as_slice()),
+                Err(error) => error.kind() == std::io::ErrorKind::NotFound && kept.is_none(),
+            },
+        }
+    }
+}
+
+/// What every file one read of the rules depends on was when it was read.
 #[derive(Default)]
-struct Sources(Vec<(PathBuf, Stamp)>);
+struct Sources(Vec<(PathBuf, Source)>);
 
 impl Sources {
     fn stamp(&mut self, path: &Path) {
-        self.0.push((path.to_path_buf(), Stamp::of(path)));
+        self.0.push((path.to_path_buf(), Source::Stamp(Stamp::of(path))));
     }
 
     /// Records that only whether the directory at `path` is there matters, not what it
     /// holds.
     fn presence(&mut self, path: &Path) {
-        self.0.push((path.to_path_buf(), Stamp::of(path).presence()));
+        self.0.push((path.to_path_buf(), Source::Stamp(Stamp::of(path).presence())));
+    }
+
+    /// The bytes reading the ignore file at `path` gave, `None` when it is absent or could
+    /// not be read, recorded as they were read.
+    fn bytes(&mut self, path: &Path, read: std::io::Result<Vec<u8>>) -> Option<Vec<u8>> {
+        let gone = read.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+        let bytes = self.checked(path, read);
+        if bytes.is_some() || gone {
+            self.0.push((path.to_path_buf(), Source::Bytes(bytes.clone())));
+        }
+        bytes
     }
 
     /// What reading `path` gave, `None` when it is absent or could not be read. Rules read
@@ -191,14 +231,22 @@ impl Sources {
             Ok(value) => Some(value),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(_) => {
-                self.0.push((path.to_path_buf(), Stamp::Unknown));
+                self.0.push((path.to_path_buf(), Source::Stamp(Stamp::Unknown)));
                 None
             }
         }
     }
 
+    /// Whether a file was there but could not be read.
+    fn unreadable(&self) -> bool {
+        self.0.iter().any(|(_, source)| matches!(source, Source::Stamp(Stamp::Unknown)))
+    }
+
     fn settled(&self, read_at: SystemTime) -> bool {
-        self.0.iter().all(|(_, stamp)| stamp.settled(read_at))
+        self.0.iter().all(|(_, source)| match source {
+            Source::Stamp(stamp) => stamp.settled(read_at),
+            Source::Bytes(_) => true,
+        })
     }
 }
 
@@ -275,9 +323,8 @@ fn read_rules(top: &Path, git_dir: &Path, sources: &mut Sources) -> WorkTreeRule
 /// code page still counts: only a line that is not UTF-8, which cannot name a path the
 /// analyzer sees, is skipped, with a warning.
 fn read_ignore_file(file: &Path, sources: &mut Sources) -> Vec<String> {
-    sources.stamp(file);
     let bytes = std::fs::read(file);
-    let Some(bytes) = sources.checked(file, bytes) else { return Vec::new() };
+    let Some(bytes) = sources.bytes(file, bytes) else { return Vec::new() };
     let bytes = bytes.strip_prefix(b"\xef\xbb\xbf".as_slice()).unwrap_or(&bytes);
     let mut skipped = 0usize;
     let lines = bytes
@@ -590,12 +637,57 @@ mod tests {
         let removed = super::rules_of(top, &git_dir);
         assert!(!leaves_out(&removed, top, "nested/copy"), "a removed worktree is still listed");
 
-        // A file changed moments ago may change again within its time stamp's resolution
-        // without a trace, so what was read from it is not kept.
-        write(&gitignore, "build/\ngen/\n");
+        // A worktree record changed moments ago may change again within its time stamp's
+        // resolution without a trace, so what was read from it is not kept.
+        add_worktree(top, "nested/again");
         let fresh = super::rules_of(top, &git_dir);
-        assert!(leaves_out(&fresh, top, "gen"));
+        assert!(leaves_out(&fresh, top, "nested/again"));
         assert!(!Arc::ptr_eq(&fresh, &super::rules_of(top, &git_dir)));
+    }
+
+    #[test]
+    fn an_ignore_file_rewritten_with_its_old_time_is_read_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let top = dir.path();
+        let git_dir = top.join(".git");
+        let gitignore = top.join(".gitignore");
+        fs::create_dir_all(&git_dir).unwrap();
+        write(&gitignore, "src/gen/\n");
+        settle(&gitignore, Duration::from_secs(3600));
+        let modified = fs::metadata(&gitignore).unwrap().modified().unwrap();
+        let first = super::rules_of(top, &git_dir);
+        assert!(leaves_out(&first, top, "src/gen"));
+
+        // The same length and the old modification time: what a copy keeping times leaves.
+        write(&gitignore, "src/gem/\n");
+        fs::File::options().write(true).open(&gitignore).unwrap().set_modified(modified).unwrap();
+        let rewritten = super::rules_of(top, &git_dir);
+        assert!(leaves_out(&rewritten, top, "src/gem"));
+        assert!(!leaves_out(&rewritten, top, "src/gen"));
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_for_a_moment_keeps_the_rules_read_last() {
+        let dir = tempfile::tempdir().unwrap();
+        let top = dir.path();
+        let git_dir = top.join(".git");
+        let gitignore = top.join(".gitignore");
+        fs::create_dir_all(&git_dir).unwrap();
+        write(&gitignore, "build/\n");
+        let first = super::rules_of(top, &git_dir);
+
+        // A directory in its place reads as an error, as a file being rewritten can.
+        fs::remove_file(&gitignore).unwrap();
+        fs::create_dir(&gitignore).unwrap();
+        let unreadable = super::rules_of(top, &git_dir);
+        assert!(Arc::ptr_eq(&first, &unreadable), "the rules read last were dropped");
+        assert!(leaves_out(&unreadable, top, "build"));
+
+        fs::remove_dir(&gitignore).unwrap();
+        write(&gitignore, ".claude/\n");
+        let readable = super::rules_of(top, &git_dir);
+        assert!(leaves_out(&readable, top, ".claude"));
+        assert!(!leaves_out(&readable, top, "build"));
     }
 
     #[test]
