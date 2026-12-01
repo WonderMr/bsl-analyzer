@@ -102,6 +102,9 @@ fn write_module(root: &Path, name: &str, body: &str) {
 
 fn server_for(root: &Path) -> Retired {
     let state = SharedState::workspace(root.to_path_buf()).expect("valid workspace project");
+    // Eager, so the name-index warm-up is running when a task's body starts: the body must
+    // still hand back the answer, not the warm-up's envelope.
+    state.warm_reference_indexes_eagerly(&[TOOL.to_owned()]);
     let gate = ToolGate::for_launch(McpProfile::Workspace, &[TOOL.to_owned()]);
     Retired(McpServer::with_gate(McpProfile::Workspace, state, &gate))
 }

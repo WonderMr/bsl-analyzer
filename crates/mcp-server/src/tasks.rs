@@ -25,7 +25,8 @@ use rmcp::task_manager::{TaskContext, TaskExit, TaskOptions};
 use rmcp::ErrorData as McpError;
 
 use crate::diagnostics_state::{
-    resident_call, CallOutcome, DiagnosticsState, DiagnosticsStatus, ResidentSession,
+    resident_call, resident_task_call, CallOutcome, DiagnosticsState, DiagnosticsStatus,
+    ResidentSession,
 };
 use crate::tools::location::ReasonCode;
 use crate::McpServer;
@@ -196,7 +197,7 @@ where
     // long answered, and its token with it. Cancelling THIS one is what reaches the blocking
     // read, through the same registry a client cancellation reaches it by.
     let ct = tokio_util::sync::CancellationToken::new();
-    let call = resident_call(diag, ct.clone(), body);
+    let call = resident_task_call(diag, ct.clone(), body);
     tokio::pin!(call);
     let stop = tokio::time::sleep_until(expires);
     tokio::pin!(stop);

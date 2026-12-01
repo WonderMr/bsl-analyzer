@@ -69,6 +69,17 @@ pub(crate) struct StandaloneNotice {
     abandoned: bool,
 }
 
+/// The launch knob for the `references` name-index warm-up: `eager` warms after every
+/// resident publication from the start, whether or not `references` is ever called; anything
+/// else, or nothing, leaves the first `references` call to start it.
+pub(crate) const REFERENCES_WARM_UP_ENV: &str = "BSL_MCP_REFERENCES_WARM_UP";
+
+/// Whether [`REFERENCES_WARM_UP_ENV`] asks for the eager warm-up.
+fn eager_reference_warm_up() -> bool {
+    std::env::var(REFERENCES_WARM_UP_ENV)
+        .is_ok_and(|value| value.trim().eq_ignore_ascii_case("eager"))
+}
+
 /// Appended to an advisory nobody keeps current any more.
 const UNTRACKED_ADVISORY_NOTE: &str =
     "(no longer tracked: the workspace watcher has stopped; restart the server to refresh it)";
@@ -1160,15 +1171,25 @@ impl SharedState {
         self.diagnostics.ensure_loading();
     }
 
-    /// When `references` is among `enabled_tools`, build the name indexes it folds in the
-    /// background after every resident publication, and start the resident build if none
-    /// is running. A cold `references` call otherwise parses every workspace file inside
-    /// the call, minutes on a large configuration; with the warm-up its calls answer the
-    /// loading envelope until the indexes are built. A serve path calls this once per
-    /// launch or session; later calls change nothing. No-op for any other tool set.
+    /// [`Self::warm_reference_indexes_eagerly`] when the launch asks for it through
+    /// [`REFERENCES_WARM_UP_ENV`]` = eager`. Otherwise nothing: the first `references` call
+    /// over a cold resident starts the warm-up of the name indexes it folds, and answers the
+    /// loading envelope while it runs. A serve path calls this once per launch or session.
     pub fn warm_reference_indexes(&self, enabled_tools: &[String]) {
+        if eager_reference_warm_up() {
+            self.warm_reference_indexes_eagerly(enabled_tools);
+        }
+    }
+
+    /// When `references` is among `enabled_tools`, build the name indexes it folds in the
+    /// background after every resident publication, whether or not `references` is called,
+    /// and start the resident build if none is running. On a configuration of several
+    /// thousand modules that is about a gigabyte more memory and a minute of the fan-out pool
+    /// after every publication, idle evictions included, bought so that the first
+    /// `references` call finds the indexes warm. No-op for any other tool set.
+    pub fn warm_reference_indexes_eagerly(&self, enabled_tools: &[String]) {
         if enabled_tools.iter().any(|tool| tool == "references") {
-            self.diagnostics.warm_name_indexes_after_publish();
+            self.diagnostics.warm_name_indexes_eagerly();
         }
     }
 

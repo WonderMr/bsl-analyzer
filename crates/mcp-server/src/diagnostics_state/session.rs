@@ -69,6 +69,9 @@ pub(crate) enum CallOutcome<T> {
 pub(crate) struct ResidentSession {
     diag: DiagnosticsState,
     cancel: Arc<RequestCancel>,
+    /// The call runs as an MCP task: its caller waits for the answer instead of retrying, so
+    /// an envelope that says "come back" would be the task's result.
+    in_task: bool,
 }
 
 impl ResidentSession {
@@ -269,12 +272,19 @@ impl ResidentSession {
         self.diag.status_report()
     }
 
-    /// The report a `references` loading envelope is rendered from while the background
-    /// name-index warm-up runs ([`DiagnosticsState::name_warm_report`]), `None` otherwise.
+    /// Whether this `references` call answers the name-index warm-up's envelope instead of
+    /// warming the indexes itself ([`DiagnosticsState::name_warm_holds`]). Asked inside the
+    /// read that would warm them; a task never holds, since its caller waits for the answer.
+    pub(crate) fn name_warm_holds(&self) -> bool {
+        self.diag.name_warm_holds(self.in_task)
+    }
+
+    /// What the `references` envelope says while the background name-index warm-up runs
+    /// ([`DiagnosticsState::name_warm_report`]), `None` otherwise.
     ///
     /// A cancelled request unwinds here, as it does at a read: the envelope is an answer,
     /// and a cancelled call is never handed one.
-    pub(crate) fn name_warm_report(&self) -> Option<super::types::StatusReport> {
+    pub(crate) fn name_warm_report(&self) -> Option<super::lifecycle::NameWarmReport> {
         if self.cancel.is_cancelled() {
             std::panic::resume_unwind(Box::new(salsa::Cancelled::Local));
         }
@@ -310,8 +320,35 @@ where
     F: FnOnce(&ResidentSession) -> T + Send + 'static,
     T: Send + 'static,
 {
+    resident_call_as(diag, ct, false, body).await
+}
+
+/// [`resident_call`] for the body of an MCP task, whose caller waits for the answer: a body
+/// that would answer "come back later" does the work instead.
+pub(crate) async fn resident_task_call<T, F>(
+    diag: DiagnosticsState,
+    ct: tokio_util::sync::CancellationToken,
+    body: F,
+) -> CallOutcome<T>
+where
+    F: FnOnce(&ResidentSession) -> T + Send + 'static,
+    T: Send + 'static,
+{
+    resident_call_as(diag, ct, true, body).await
+}
+
+async fn resident_call_as<T, F>(
+    diag: DiagnosticsState,
+    ct: tokio_util::sync::CancellationToken,
+    in_task: bool,
+    body: F,
+) -> CallOutcome<T>
+where
+    F: FnOnce(&ResidentSession) -> T + Send + 'static,
+    T: Send + 'static,
+{
     let cancel = Arc::new(RequestCancel::default());
-    let session = ResidentSession { diag, cancel: Arc::clone(&cancel) };
+    let session = ResidentSession { diag, cancel: Arc::clone(&cancel), in_task };
 
     let join = tokio::task::spawn_blocking(move || {
         match salsa::Cancelled::catch(AssertUnwindSafe(|| body(&session))) {

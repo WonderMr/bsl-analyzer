@@ -2748,17 +2748,32 @@ impl McpServer {
             "references",
             ct,
             move |session| {
-                // The background warm-up is building the same indexes the line below would:
-                // answering now would mean running the rest of it inside this call, minutes
-                // on a large configuration, so the call is told to come back instead.
-                if let Some(report) = session.name_warm_report() {
-                    return Ok(tools::references::warming(&report));
-                }
                 // Before the read that folds them: the name indexes' per-file halves,
                 // warmed in chunks with a trim between, so a cold index is built from
                 // memos instead of holding every workspace file's syntax tree at once.
+                //
+                // Unless the background warm-up is building them, or this call starts it:
+                // the call then answers its envelope instead of running the warm-up inside
+                // the call, minutes on a large configuration. The decision is taken in the
+                // read that would warm, so a publication cannot open a warm-up between the
+                // two and leave this call running all of it under one hold.
                 let cancel = std::sync::Arc::clone(session.cancel());
-                let _ = session.read_fanout(|resident, _| resident.warm_name_indexes(&cancel));
+                let warm_or_hold = || {
+                    session.read_fanout(|resident, _| {
+                        if session.name_warm_holds() {
+                            return false;
+                        }
+                        resident.warm_name_indexes(&cancel);
+                        true
+                    })
+                };
+                if matches!(warm_or_hold(), ResidentOutcome::Ready(false, _)) {
+                    if let Some(report) = session.name_warm_report() {
+                        return Ok(tools::references::warming(&report));
+                    }
+                    // The warm-up ended between the decision and its report: decide again.
+                    let _ = warm_or_hold();
+                }
                 graph.read_optional(|snapshot| {
                     let graph_source = graph_name_source(&graph, snapshot);
 
@@ -6802,8 +6817,10 @@ mod reference_name_warm_up {
                 .expect("the loading envelope is an answer, not an error"),
         );
         assert_eq!(held["status"], "loading", "{held}");
-        assert_eq!(held["state"], "loading", "{held}");
+        assert_eq!(held["state"], "ready", "the resident itself is ready: {held}");
+        assert_eq!(held["phase"], tools::references::NAME_INDEXES_PHASE, "{held}");
         assert_eq!(held["detail"], tools::references::WARMING_DETAIL, "{held}");
+        assert!(held["retry_after_ms"].is_u64(), "the envelope says when to come back: {held}");
         assert!(held.get("outcome").is_none(), "no reference answer was computed: {held}");
 
         let card = inline(

@@ -167,39 +167,133 @@ fn publish_build_failure(inner: &mut Inner, message: String) {
 /// The background warm-up of the name indexes `references` folds.
 ///
 /// A cold `references` call parses every workspace file to build them, which on a large
-/// configuration is minutes inside one call. The indexes are a pure function of the
-/// resident, so once a served `references` asks for them they are built after every
-/// publication instead, one chunk per hold of the resident lock: the other readers wait
-/// for a chunk, not for the workspace.
+/// configuration is minutes inside one call. The first `references` call over a cold
+/// resident starts the warm-up instead and answers the loading envelope; once `references`
+/// has asked, every later publication warms its resident too, until an idle eviction says
+/// that nobody is asking any more. The warm-up runs one chunk per hold of the resident lock:
+/// the other readers wait for a chunk, not for the workspace. The cost is the same parse a
+/// cold call pays, moved out of the call: about a gigabyte of memos and a minute of the
+/// fan-out pool on a configuration of several thousand modules, which is why nothing is
+/// warmed for a server whose `references` nobody calls unless the launch asks for it.
 #[derive(Default)]
 pub(super) struct NameWarm {
-    /// Raised by [`DiagnosticsState::warm_name_indexes_after_publish`], never lowered: the
-    /// tool that reads the indexes is served for the life of the state.
+    /// Every publication warms the resident it publishes. Raised by a `references` call and
+    /// lowered by an idle eviction; the eager launch keeps it raised.
     wanted: bool,
-    /// Bumped by every warm-up that starts. A warm-up clears `since` only under its own
-    /// epoch, so one that a newer publication replaced cannot end the newer one's.
+    /// The launch asked to warm after every publication whatever `references` does.
+    eager: bool,
+    /// Bumped by every publication of a resident, so a warm-up can name the one it covered.
+    publication: u64,
+    /// The served file count of the latest publication.
+    files: usize,
+    /// Below this many files a `references` call warms the indexes itself: it takes the
+    /// call a few seconds, and an envelope would cost the caller a round trip for nothing.
+    /// The eager launch warms whatever the size.
+    min_files: usize,
+    /// The publication the latest warm-up was opened for.
+    opened_for: Option<u64>,
+    /// The publication a warm-up last ran to its end over.
+    warmed: Option<u64>,
+    /// Bumped by every warm-up that starts. A warm-up ends the flag only under its own epoch,
+    /// so one that a newer warm-up replaced cannot end the newer one's.
     epoch: u64,
     /// When the warm-up in flight started; `None` when none is running.
     since: Option<Instant>,
+    /// When the wait that the warm-up in flight continues began: kept when a warm-up replaces
+    /// a running one, so the bound on the wait counts all of it.
+    waiting_since: Option<Instant>,
+    /// Warm-ups replaced by a newer one since that wait began.
+    replaced: u32,
+    /// How long the last warm-up that ran to its end took: the yardstick of the bound.
+    last_full: Option<Duration>,
+    /// Chunks the warm-up in flight has warmed, and planned (zero until it has planned).
+    chunks_done: usize,
+    chunks_total: usize,
     /// The cancellation of the warm-up in flight. A shutdown cancels it, and so does the
     /// warm-up that replaces it: either way the chunk on the fan-out pool stops at its next
     /// query instead of running to its end.
     cancel: Option<Arc<RequestCancel>>,
 }
 
+/// The default of [`NameWarm::min_files`]: a thousand modules of a typical configuration
+/// parse in a few seconds.
+const NAME_WARM_MIN_FILES: usize = 1_000;
+
+/// How many warm-ups a newer publication may replace while `references` waits before the
+/// call stops waiting and warms the indexes itself: publications that come faster than a
+/// warm-up would otherwise keep every call on the envelope.
+const MAX_REPLACED_WARM_UPS: u32 = 2;
+
 impl NameWarm {
-    /// Open a warm-up: a new epoch, its clock and its cancellation. The warm-up this one
-    /// replaces, if any, is cancelled.
+    fn new() -> Self {
+        Self { min_files: NAME_WARM_MIN_FILES, ..Self::default() }
+    }
+
+    /// Whether the resident published last is large enough to warm in the background.
+    fn worth_a_warm_up(&self) -> bool {
+        self.eager || self.files >= self.min_files
+    }
+
+    /// Open a warm-up over the publication served now: a new epoch, its clock and its
+    /// cancellation. The warm-up this one replaces, if any, is cancelled, and the wait it
+    /// was part of goes on.
     fn open(&mut self) -> (u64, Arc<RequestCancel>) {
         if let Some(replaced) = self.cancel.take() {
             replaced.cancel_all();
         }
+        if self.since.is_some() {
+            self.replaced = self.replaced.saturating_add(1);
+        } else {
+            self.waiting_since = Some(Instant::now());
+            self.replaced = 0;
+        }
         let cancel = Arc::new(RequestCancel::default());
         self.epoch = self.epoch.wrapping_add(1);
         self.since = Some(Instant::now());
+        self.opened_for = Some(self.publication);
+        self.chunks_done = 0;
+        self.chunks_total = 0;
         self.cancel = Some(Arc::clone(&cancel));
         (self.epoch, cancel)
     }
+
+    /// Whether `references` has waited on warm-ups long enough to warm the indexes itself:
+    /// [`MAX_REPLACED_WARM_UPS`] of them replaced, or twice the time a whole warm-up last
+    /// took.
+    fn wait_exhausted(&self) -> bool {
+        if self.replaced >= MAX_REPLACED_WARM_UPS {
+            return true;
+        }
+        match (self.waiting_since, self.last_full) {
+            (Some(since), Some(full)) => since.elapsed() > full.saturating_mul(2),
+            _ => false,
+        }
+    }
+}
+
+/// What the `references` warm-up envelope says about the warm-up in flight.
+pub(crate) struct NameWarmReport {
+    /// The resident's own lifecycle snapshot, with `elapsed_ms` counted from the start of
+    /// the warm-up.
+    pub(crate) status: StatusReport,
+    pub(crate) chunks_done: usize,
+    pub(crate) chunks_total: usize,
+    /// When to ask again, estimated from the pace of the chunks done so far.
+    pub(crate) retry_after_ms: u64,
+}
+
+/// The pause the warm-up envelope advises: what the warm-up still needs at the pace it has
+/// kept, held between one and ten seconds. Two seconds before it has a pace.
+fn name_warm_retry_after_ms(elapsed: Duration, done: usize, total: usize) -> u64 {
+    const FLOOR: u64 = 1_000;
+    const CEILING: u64 = 10_000;
+    const NO_PACE_YET: u64 = 2_000;
+    if done == 0 || total <= done {
+        return NO_PACE_YET;
+    }
+    let per_chunk = elapsed.as_millis() / done as u128;
+    let left = per_chunk.saturating_mul((total - done) as u128);
+    u64::try_from(left).unwrap_or(u64::MAX).clamp(FLOOR, CEILING)
 }
 
 /// What a caller still needs after [`publish_build_success`] moved the built resident into
@@ -227,7 +321,7 @@ struct OpenedNameWarm {
 impl Drop for OpenedNameWarm {
     fn drop(&mut self) {
         if self.cancel.is_some() {
-            self.state.finish_name_warm(self.epoch);
+            self.state.finish_name_warm(self.epoch, None);
         }
     }
 }
@@ -265,7 +359,7 @@ impl DiagnosticsState {
         // Opened together with `Ready`, under the same hold: a `references` call that reads
         // the published resident before the worker is spawned meets the warm-up's envelope,
         // not a cold index it would build inside the call.
-        let name_warm = self.open_name_warm();
+        let name_warm = self.open_name_warm_for_publication(files);
         PublishTail {
             files,
             scan_roots: built.scan_roots,
@@ -608,6 +702,13 @@ impl DiagnosticsState {
         lock_recover(&self.name_warm).open().0
     }
 
+    /// Warm in the background however few files the resident serves, for a test whose stand
+    /// is far below [`NameWarm::min_files`].
+    #[cfg(test)]
+    pub(crate) fn warm_small_residents_for_test(&self) {
+        lock_recover(&self.name_warm).min_files = 0;
+    }
+
     /// The cancellation of the warm-up in flight, for a test that asserts who cancels it.
     #[cfg(test)]
     pub(crate) fn name_warm_cancel_for_test(&self) -> Option<Arc<RequestCancel>> {
@@ -617,8 +718,9 @@ impl DiagnosticsState {
     /// End the warm-up of `epoch` the way a finishing one does.
     #[cfg(test)]
     pub(crate) fn end_name_warm_for_test(&self, epoch: u64) {
-        self.finish_name_warm(epoch);
+        self.finish_name_warm(epoch, None);
     }
+
 
     /// State the retry schedule this handle runs with, for a test whose subject is the
     /// pacing rather than the number it starts from. The pacing lives in the STATE, so this
@@ -859,7 +961,7 @@ impl DiagnosticsState {
             excluded: Vec::new(),
             drift_interval: DRIFT_CHECK_INTERVAL,
             eviction_after: IDLE_EVICTION,
-            name_warm: Arc::new(Mutex::new(NameWarm::default())),
+            name_warm: Arc::new(Mutex::new(NameWarm::new())),
             change_hub: None,
             hub_cursor: Arc::new(Mutex::new(None)),
             force_scan: Arc::new(AtomicBool::new(false)),
@@ -1054,66 +1156,119 @@ impl DiagnosticsState {
         }
     }
 
-    /// Warm the name indexes `references` folds in the background after every resident this
-    /// state publishes from now on, and after the one it serves now; start the build if none
-    /// has been started yet.
-    ///
-    /// The serve paths call this when `references` is among the served tools. A warm-up is
-    /// only ever ahead of the call that needs it: a `references` call that arrives while it
-    /// runs is answered with the loading envelope, and one that arrives with no warm-up
-    /// running (it ended early, say, because the resident was rebuilt under it) warms the
-    /// rest itself, as it always has.
-    ///
-    /// Only the FIRST ask starts a warm-up over a resident already served: every later
-    /// publication starts its own, and a second session attaching to a warm resident would
-    /// otherwise walk it again and hold its `references` calls on the envelope meanwhile.
-    pub(crate) fn warm_name_indexes_after_publish(&self) {
-        let first = !std::mem::replace(&mut lock_recover(&self.name_warm).wanted, true);
+    /// Warm the name indexes `references` folds after every resident this state publishes
+    /// from now on, and over the one it serves now, whether or not `references` asks: the
+    /// eager launch. Starts the build if none has been started yet.
+    pub(crate) fn warm_name_indexes_eagerly(&self) {
+        let first = {
+            let mut warm = lock_recover(&self.name_warm);
+            let first = !warm.eager;
+            warm.eager = true;
+            warm.wanted = true;
+            first
+        };
         if first && matches!(self.status(), DiagnosticsStatus::Ready { .. }) {
             self.start_name_warm();
         }
         self.ensure_loading();
     }
 
-    /// While a background name-index warm-up runs over a ready resident, the snapshot a
-    /// `references` loading envelope is rendered from: the resident answers, but the answer
-    /// `references` would give now is the rest of the warm-up run inside the call. `None`
-    /// when no warm-up runs, and when the resident itself is not ready — then the read
-    /// reports the resident's own state.
-    pub(crate) fn name_warm_report(&self) -> Option<StatusReport> {
-        let since = lock_recover(&self.name_warm).since?;
-        let mut report = self.status_report();
-        if report.state != "ready" {
+    /// Whether a `references` call answers the warm-up's envelope (`true`) instead of warming
+    /// the name indexes itself.
+    ///
+    /// Asked under the resident lock, in the same hold the call would warm in, so that a
+    /// publication cannot open a warm-up between the decision and the work; it takes the
+    /// warm-up's own lock and nothing else for that reason.
+    ///
+    /// The call counts as `references` asking: from now on every publication warms its
+    /// resident. A resident nobody has opened a warm-up for gets one here, and the call
+    /// answers its envelope. The call warms the rest itself when the indexes are warm
+    /// already, when `in_task` says its caller waits for the answer instead of retrying, when
+    /// the wait has outlasted its bound, when the resident is too small to be worth a
+    /// warm-up, and when the warm-up opened for this resident ended without running to its
+    /// end.
+    pub(crate) fn name_warm_holds(&self, in_task: bool) -> bool {
+        let opened = {
+            let mut warm = lock_recover(&self.name_warm);
+            warm.wanted = true;
+            if in_task || warm.warmed == Some(warm.publication) {
+                return false;
+            }
+            if warm.since.is_some() {
+                return !warm.wait_exhausted();
+            }
+            if !warm.worth_a_warm_up()
+                || warm.opened_for == Some(warm.publication)
+                || self.shutdown.load(Ordering::SeqCst)
+            {
+                return false;
+            }
+            let (epoch, cancel) = warm.open();
+            OpenedNameWarm { state: self.clone(), epoch, cancel: Some(cancel) }
+        };
+        self.spawn_name_warm(Some(opened));
+        true
+    }
+
+    /// While a background name-index warm-up runs over a ready resident, what the
+    /// `references` envelope says about it. `None` when no warm-up runs, and when the
+    /// resident itself is not ready: then the read reports the resident's own state.
+    pub(crate) fn name_warm_report(&self) -> Option<NameWarmReport> {
+        let (since, chunks_done, chunks_total) = {
+            let warm = lock_recover(&self.name_warm);
+            (warm.since?, warm.chunks_done, warm.chunks_total)
+        };
+        let mut status = self.status_report();
+        if status.state != "ready" {
             return None;
         }
-        report.state = "loading";
-        report.elapsed_ms = Some(millis(since.elapsed()));
-        Some(report)
+        let elapsed = since.elapsed();
+        status.elapsed_ms = Some(millis(elapsed));
+        Some(NameWarmReport {
+            status,
+            chunks_done,
+            chunks_total,
+            retry_after_ms: name_warm_retry_after_ms(elapsed, chunks_done, chunks_total),
+        })
     }
 
-    /// Start a background warm-up of the name indexes over the resident served now.
+    /// Start a background warm-up over the resident served now, unless one runs already or
+    /// the indexes are warm.
     fn start_name_warm(&self) {
-        let opened = self.open_name_warm();
-        self.spawn_name_warm(opened);
+        let opened = {
+            let mut warm = lock_recover(&self.name_warm);
+            if !warm.wanted
+                || warm.since.is_some()
+                || warm.warmed == Some(warm.publication)
+                || self.shutdown.load(Ordering::SeqCst)
+            {
+                return;
+            }
+            let (epoch, cancel) = warm.open();
+            OpenedNameWarm { state: self.clone(), epoch, cancel: Some(cancel) }
+        };
+        self.spawn_name_warm(Some(opened));
     }
 
-    /// Open a warm-up when a served `references` has asked for one: its epoch, its clock and
-    /// its cancellation. A warm-up already running is cancelled and retired by the epoch this
-    /// one takes: the resident it was warming may be the one replaced.
+    /// Count a publication, and open its warm-up when `references` has asked for one. A
+    /// warm-up already running is cancelled and retired by the epoch this one takes: the
+    /// resident it was warming is the one replaced.
     ///
     /// Nothing opens once the state is shutting down, and the flag is read under the lock
     /// `shutdown` takes after raising it: a shutdown either comes first and is seen here, or
     /// comes after and cancels what this opened.
-    fn open_name_warm(&self) -> Option<OpenedNameWarm> {
+    fn open_name_warm_for_publication(&self, files: usize) -> Option<OpenedNameWarm> {
         let mut warm = lock_recover(&self.name_warm);
-        if !warm.wanted || self.shutdown.load(Ordering::SeqCst) {
+        warm.publication = warm.publication.wrapping_add(1);
+        warm.files = files;
+        if !warm.wanted || !warm.worth_a_warm_up() || self.shutdown.load(Ordering::SeqCst) {
             return None;
         }
         let (epoch, cancel) = warm.open();
         Some(OpenedNameWarm { state: self.clone(), epoch, cancel: Some(cancel) })
     }
 
-    /// Run the warm-up [`Self::open_name_warm`] opened on a thread of its own.
+    /// Run an opened warm-up on a thread of its own.
     fn spawn_name_warm(&self, opened: Option<OpenedNameWarm>) {
         let Some(mut opened) = opened else { return };
         let Some(cancel) = opened.cancel.take() else { return };
@@ -1124,45 +1279,52 @@ impl DiagnosticsState {
             .spawn(move || state.run_name_warm(epoch, &cancel));
         if let Err(error) = spawned {
             tracing::warn!(%error, "could not spawn the name-index warm-up");
-            self.finish_name_warm(epoch);
+            self.finish_name_warm(epoch, None);
         }
     }
 
     /// Warm the name indexes chunk by chunk, each chunk under one hold of the resident lock.
     ///
-    /// Ends early when `cancel` fires (the state shuts down, or a newer warm-up takes over;
-    /// the chunk in progress stops at its next query) and when the resident is gone or
-    /// rebuilding (a read that does not come back `Ready`); the next publication starts a
-    /// warm-up of its own. Every chunk is a read, so the warm-up counts as use: the idle
-    /// clock starts when it ends, not when the resident was published.
+    /// The chunks are planned from the file list one read takes, and weighed on disk outside
+    /// the lock. Ends early when `cancel` fires (the state shuts down, or a newer warm-up
+    /// takes over; the chunk in progress stops at its next query), when a full reload starts
+    /// building the resident that will replace this one (its publication warms that one),
+    /// and when the resident is gone or rebuilding (a read that does not come back `Ready`).
+    /// Every chunk is a read, so the warm-up counts as use: the idle clock starts when it
+    /// ends, not when the resident was published.
     fn run_name_warm(&self, epoch: u64, cancel: &RequestCancel) {
-        // Clears the flag however the warm-up ends, a panic included: a flag left raised
-        // would answer every `references` call with the loading envelope for ever.
+        // Ends the warm-up however it ends, a panic included: a flag left raised would answer
+        // every `references` call with the envelope until the wait runs out.
         struct Finish<'a> {
             state: &'a DiagnosticsState,
             epoch: u64,
+            ran_for: Option<Duration>,
         }
         impl Drop for Finish<'_> {
             fn drop(&mut self) {
-                self.state.finish_name_warm(self.epoch);
+                self.state.finish_name_warm(self.epoch, self.ran_for);
             }
         }
-        let _finish = Finish { state: self, epoch };
+        let mut finish = Finish { state: self, epoch, ran_for: None };
 
         let started = Instant::now();
-        let chunks = match self.read_mut(|resident, _| resident.background_warm_chunks()) {
-            ResidentOutcome::Ready(chunks, _) => chunks,
+        let files = match self.read_mut(|resident, _| resident.warm_plan_files()) {
+            ResidentOutcome::Ready(files, _) => files,
             _ => return,
         };
-        for chunk in &chunks {
-            if cancel.is_cancelled() {
+        let chunks = DiagnosticsResident::background_warm_chunks(files);
+        self.note_name_warm_progress(epoch, 0, chunks.len());
+        for (done, chunk) in chunks.iter().enumerate() {
+            if cancel.is_cancelled() || self.reload_running() {
                 return;
             }
             let warmed = self.read_mut(|resident, _| resident.warm_name_indexes_of(chunk, cancel));
             if !matches!(warmed, ResidentOutcome::Ready(true, _)) {
                 return;
             }
+            self.note_name_warm_progress(epoch, done + 1, chunks.len());
         }
+        finish.ran_for = Some(started.elapsed());
         tracing::info!(
             chunks = chunks.len(),
             elapsed_ms = millis(started.elapsed()),
@@ -1170,11 +1332,28 @@ impl DiagnosticsState {
         );
     }
 
-    fn finish_name_warm(&self, epoch: u64) {
+    fn note_name_warm_progress(&self, epoch: u64, done: usize, total: usize) {
         let mut warm = lock_recover(&self.name_warm);
         if warm.epoch == epoch {
-            warm.since = None;
-            warm.cancel = None;
+            warm.chunks_done = done;
+            warm.chunks_total = total;
+        }
+    }
+
+    /// End the warm-up of `epoch`. One that ran to its end (`ran_for`) marks its publication
+    /// warm and sets the yardstick of the bound.
+    fn finish_name_warm(&self, epoch: u64, ran_for: Option<Duration>) {
+        let mut warm = lock_recover(&self.name_warm);
+        if warm.epoch != epoch {
+            return;
+        }
+        warm.since = None;
+        warm.cancel = None;
+        warm.waiting_since = None;
+        warm.replaced = 0;
+        if let Some(took) = ran_for {
+            warm.warmed = warm.opened_for;
+            warm.last_full = Some(took);
         }
     }
 
@@ -2062,6 +2241,12 @@ impl DiagnosticsState {
         self.drop_cursor();
         drop(inner);
         *lock_recover(&self.scan) = None;
+        // Ten idle minutes say nobody is asking: the rebuild the next call starts warms no
+        // name indexes until `references` asks again, unless the launch is eager.
+        {
+            let mut warm = lock_recover(&self.name_warm);
+            warm.wanted = warm.eager;
+        }
         tracing::info!("diagnostics resident db evicted after idle period");
         true
     }
@@ -2157,6 +2342,34 @@ pub(crate) fn lock_inner<T>(mutex: &ide::FairMutex<T>) -> impl DerefMut<Target =
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The wait on warm-ups ends when newer publications have replaced two of them, or
+    /// when it has lasted twice as long as the last warm-up that ran to its end.
+    #[test]
+    fn the_wait_on_warm_ups_is_bounded_by_replacements_and_by_the_last_full_warm_up() {
+        let mut warm = NameWarm::default();
+        warm.open();
+        assert!(!warm.wait_exhausted(), "a first warm-up is waited on");
+        warm.open();
+        assert!(!warm.wait_exhausted(), "one replaced warm-up is still waited on");
+        warm.open();
+        assert!(warm.wait_exhausted(), "two replaced warm-ups end the wait");
+
+        let last_full = Some(Duration::from_millis(1));
+        let mut warm = NameWarm { last_full, ..NameWarm::default() };
+        warm.open();
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(warm.wait_exhausted(), "twice the last full warm-up ends the wait");
+    }
+
+    /// The advised pause follows the pace of the chunks done so far, within its bounds.
+    #[test]
+    fn the_warm_up_retry_advice_follows_its_pace_within_bounds() {
+        assert_eq!(name_warm_retry_after_ms(Duration::from_secs(5), 0, 100), 2_000, "no pace");
+        assert_eq!(name_warm_retry_after_ms(Duration::from_secs(4), 40, 100), 6_000);
+        assert_eq!(name_warm_retry_after_ms(Duration::from_millis(500), 50, 100), 1_000);
+        assert_eq!(name_warm_retry_after_ms(Duration::from_secs(60), 50, 100), 10_000);
+    }
     use crate::diagnostics_state::test_support::{
         sample_workspace, state_with_hub, wait_ready, wait_until,
     };

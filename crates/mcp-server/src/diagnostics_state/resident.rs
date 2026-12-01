@@ -615,6 +615,21 @@ const SWEEP_CHUNK: stdx::batch::BatchBudget =
 const BACKGROUND_WARM_CHUNK: stdx::batch::BatchBudget =
     stdx::batch::BatchBudget::files(64).with_bytes(4 << 20);
 
+/// `files` in chunks within `budget` of files and of bytes on disk, in their order.
+fn plan_chunks(
+    files: Vec<(FileId, String)>,
+    budget: stdx::batch::BatchBudget,
+) -> Vec<Vec<(FileId, String)>> {
+    stdx::batch::chunks_by_budget(
+        &files,
+        |(_, path)| std::fs::metadata(path).map_or(0, |meta| meta.len()),
+        budget,
+    )
+    .into_iter()
+    .map(<[(FileId, String)]>::to_vec)
+    .collect()
+}
+
 impl DiagnosticsResident {
     /// Evict memos beyond their interactive caps and drop the parser's thread-local
     /// green-node caches on the sweep pool. The freed pages are left to the allocator:
@@ -648,16 +663,19 @@ impl DiagnosticsResident {
     /// One chunk of [`Self::warm_name_indexes`], for a warm-up that takes the resident
     /// lock once per chunk so the readers queued behind it wait for a chunk, not for the
     /// whole workspace. The chunks are planned once ([`Self::background_warm_chunks`]) and the
-    /// resident may change between two of them: a file the drift has removed since is
-    /// skipped, because its id no longer names a source the database can read. Reports
-    /// whether the chunk ran to its end: `false` when `cancel` stopped it.
+    /// resident may change between two of them: a file the drift has removed or re-keyed
+    /// since is skipped, because its id no longer names a source the database serves under
+    /// that key. Reports whether the chunk ran to its end: `false` when `cancel` stopped it.
     pub(crate) fn warm_name_indexes_of(
         &mut self,
-        files: &[FileId],
+        files: &[(FileId, String)],
         cancel: &RequestCancel,
     ) -> bool {
-        let live: std::collections::HashSet<FileId> = self.by_path.values().copied().collect();
-        let files: Vec<FileId> = files.iter().copied().filter(|id| live.contains(id)).collect();
+        let files: Vec<FileId> = files
+            .iter()
+            .filter(|(id, key)| self.by_path.get(key) == Some(id))
+            .map(|(id, _)| *id)
+            .collect();
         let job = |analysis: &Analysis, file_id: FileId| analysis.warm_name_indexes(&[file_id]);
         self.warm_chunk(cancel, &files, &job)
     }
@@ -679,33 +697,30 @@ impl DiagnosticsResident {
         cancel: &RequestCancel,
         job: impl Fn(&Analysis, FileId) + Send + Sync,
     ) {
-        for chunk in self.chunks_within(SWEEP_CHUNK) {
-            if !self.warm_chunk(cancel, &chunk, &job) {
+        for chunk in plan_chunks(self.warm_plan_files(), SWEEP_CHUNK) {
+            let ids: Vec<FileId> = chunk.iter().map(|(id, _)| *id).collect();
+            if !self.warm_chunk(cancel, &ids, &job) {
                 return;
             }
         }
     }
 
-    /// Every resident file, in the chunks the background warm-up takes the resident lock
-    /// for, one at a time ([`Self::warm_name_indexes_of`]).
-    pub(crate) fn background_warm_chunks(&self) -> Vec<Vec<FileId>> {
-        self.chunks_within(BACKGROUND_WARM_CHUNK)
+    /// Every resident file with the key it is served under, by file id: what a warm-up plans
+    /// its chunks from. Owned, so the planning that weighs the files on disk can run after
+    /// the lock is let go.
+    pub(crate) fn warm_plan_files(&self) -> Vec<(FileId, String)> {
+        let mut files: Vec<(FileId, String)> =
+            self.by_path.iter().map(|(path, id)| (*id, path.clone())).collect();
+        files.sort_by_key(|(id, _)| id.0);
+        files
     }
 
-    /// Every resident file, by file id, in chunks within `budget` of files and of bytes on
-    /// disk.
-    fn chunks_within(&self, budget: stdx::batch::BatchBudget) -> Vec<Vec<FileId>> {
-        let mut files: Vec<(FileId, &str)> =
-            self.by_path.iter().map(|(path, id)| (*id, path.as_str())).collect();
-        files.sort_by_key(|(id, _)| id.0);
-        stdx::batch::chunks_by_budget(
-            &files,
-            |(_, path)| std::fs::metadata(path).map_or(0, |meta| meta.len()),
-            budget,
-        )
-        .into_iter()
-        .map(|chunk| chunk.iter().map(|(id, _)| *id).collect())
-        .collect()
+    /// `files` in the chunks the background warm-up takes the resident lock for, one at a
+    /// time ([`Self::warm_name_indexes_of`]).
+    pub(crate) fn background_warm_chunks(
+        files: Vec<(FileId, String)>,
+    ) -> Vec<Vec<(FileId, String)>> {
+        plan_chunks(files, BACKGROUND_WARM_CHUNK)
     }
 
     /// Run `job` over one chunk of files on the fan-out pool, then trim. Reports whether the
@@ -3191,43 +3206,145 @@ mod trim_tests {
             counts => Err(counts),
         });
         super::super::test_support::wait_until("the warm-up lowers its flag", || {
-            state.name_warm_report().map_or(Ok(()), |report| Err(report.elapsed_ms))
+            state.name_warm_report().map_or(Ok(()), |report| Err(report.status.elapsed_ms))
         });
     }
 
-    /// Asked for before the build, the warm-up runs after the publication without any
-    /// `references` call: every file's symbol tree and name set is memoised by the time it
-    /// lowers its flag.
+    /// Wait for the full reload in flight to publish its resident.
+    fn wait_for_reload(state: &DiagnosticsState) {
+        super::super::test_support::wait_until("the full reload publishes", || {
+            if state.reload_running() {
+                Err("running")
+            } else {
+                Ok(())
+            }
+        });
+    }
+
+    /// The eager launch, asked before the build: the warm-up runs after the publication
+    /// without any `references` call, and every file's symbol tree and name set is memoised
+    /// by the time it lowers its flag.
     #[test]
-    fn a_resident_published_after_the_ask_warms_its_name_indexes_in_the_background() {
+    fn an_eager_launch_warms_the_resident_it_publishes_without_a_references_call() {
         let dir = tempfile::tempdir().unwrap();
         workspace_with_modules(dir.path());
         let state = DiagnosticsState::for_workspace(dir.path().to_path_buf());
 
-        state.warm_name_indexes_after_publish();
+        state.warm_name_indexes_eagerly();
         wait_ready(&state);
 
         wait_for_name_indexes(&state, "the background warm-up memoises both halves");
     }
 
-    /// Asked for over a resident already served, the warm-up starts over that resident:
-    /// a session that attaches to a running daemon is not left waiting for a rebuild.
+    /// The eager launch asked over a resident already served warms that resident: a session
+    /// that attaches to a running daemon is not left waiting for a rebuild.
     #[test]
-    fn asking_over_a_served_resident_warms_that_resident() {
+    fn an_eager_ask_over_a_served_resident_warms_that_resident() {
         let dir = tempfile::tempdir().unwrap();
         workspace_with_modules(dir.path());
         let state = joined_state(dir.path());
         assert_eq!(name_index_memos(&state), (0, 0), "the control: published cold");
         assert!(state.name_warm_report().is_none(), "the control: nobody asked, nothing runs");
 
-        state.warm_name_indexes_after_publish();
+        state.warm_name_indexes_eagerly();
 
         wait_for_name_indexes(&state, "the warm-up over the served resident memoises both");
     }
 
-    /// While a warm-up runs over a ready resident, `references` is told the resident is
-    /// still loading; a warm-up that a newer one replaced cannot lower the newer one's flag;
-    /// with the resident itself not ready, the resident's own state speaks.
+    /// Nobody asks, nothing warms: a resident whose `references` is never called keeps its
+    /// indexes cold. The first call starts the warm-up and holds for its envelope; once the
+    /// warm-up has run, the call warms nothing of its own. A resident below the size worth a
+    /// warm-up is warmed by the call itself.
+    #[test]
+    fn the_first_references_call_starts_the_warm_up_and_holds_for_it() {
+        let dir = tempfile::tempdir().unwrap();
+        workspace_with_modules(dir.path());
+        let state = joined_state(dir.path());
+        state.warm_small_residents_for_test();
+        assert!(state.name_warm_report().is_none(), "the control: nobody asked, nothing runs");
+        assert_eq!(name_index_memos(&state), (0, 0), "the control: published cold");
+
+        let small = joined_state(dir.path());
+        assert!(!ready(small.read(|_, _| small.name_warm_holds(false))), "too small to wait on");
+
+        let held = ready(state.read(|_, _| state.name_warm_holds(false)));
+
+        assert!(held, "the first call over a cold resident answers the warm-up's envelope");
+        wait_for_name_indexes(&state, "the warm-up the call started memoises both halves");
+        assert!(!state.name_warm_holds(false), "over warm indexes the call answers itself");
+    }
+
+    /// Once `references` has asked, a full reload's publication warms the resident it swaps
+    /// in, and the warm-up over the replaced one stops: the indexes of the old database are
+    /// not the new one's.
+    #[test]
+    fn once_asked_a_full_reload_warms_the_resident_it_publishes() {
+        let dir = tempfile::tempdir().unwrap();
+        workspace_with_modules(dir.path());
+        let state = joined_state(dir.path());
+        state.warm_small_residents_for_test();
+        assert!(ready(state.read(|_, _| state.name_warm_holds(false))), "the ask starts one");
+
+        state.kick_full_reload();
+        wait_for_reload(&state);
+
+        wait_for_name_indexes(&state, "the publication's own warm-up memoises both halves");
+        assert!(!state.name_warm_holds(false), "the swapped-in resident is warm");
+    }
+
+    /// An idle eviction says nobody is asking: the rebuild the next call starts warms
+    /// nothing until `references` asks again, and then it does.
+    #[test]
+    fn an_idle_eviction_lowers_the_ask_until_references_asks_again() {
+        let dir = tempfile::tempdir().unwrap();
+        workspace_with_modules(dir.path());
+        let mut state = joined_state(dir.path());
+        state.warm_small_residents_for_test();
+        assert!(ready(state.read(|_, _| state.name_warm_holds(false))), "the ask starts one");
+        wait_for_name_indexes(&state, "the first warm-up runs to its end");
+
+        state.eviction_after = std::time::Duration::ZERO;
+        assert!(state.evict_if_idle(), "the idle resident is evicted");
+        state.ensure_loading();
+        wait_ready(&state);
+
+        assert!(state.name_warm_report().is_none(), "the rebuild after the eviction warms nothing");
+        assert_eq!(name_index_memos(&state), (0, 0), "the rebuilt resident is cold");
+        assert!(ready(state.read(|_, _| state.name_warm_holds(false))), "the next ask starts one");
+        wait_for_name_indexes(&state, "the warm-up the next ask started memoises both halves");
+    }
+
+    /// A state that is shutting down opens no warm-up, and the call warms what it needs itself.
+    #[test]
+    fn after_the_shutdown_an_ask_opens_no_warm_up() {
+        let dir = tempfile::tempdir().unwrap();
+        workspace_with_modules(dir.path());
+        let state = joined_state(dir.path());
+        state.warm_small_residents_for_test();
+
+        state.shutdown();
+
+        assert!(!ready(state.read(|_, _| state.name_warm_holds(false))), "no envelope to wait on");
+        assert!(state.name_warm_report().is_none(), "and no warm-up was opened");
+    }
+
+    /// A task's caller waits for the answer, so a task never holds for the envelope, even
+    /// with a warm-up in flight; a call that would retry does.
+    #[test]
+    fn a_task_never_holds_for_the_warm_up() {
+        let dir = tempfile::tempdir().unwrap();
+        workspace_with_modules(dir.path());
+        let state = joined_state(dir.path());
+        let running = state.begin_name_warm_for_test();
+
+        assert!(!state.name_warm_holds(true), "a task warms what is left itself");
+        assert!(state.name_warm_holds(false), "the control: a plain call holds");
+        state.end_name_warm_for_test(running);
+    }
+
+    /// While a warm-up runs over a ready resident, the report says how long it has run and
+    /// keeps the resident's own `ready`; a warm-up that a newer one replaced cannot lower the
+    /// newer one's flag; with the resident itself not ready, the resident's own state speaks.
     #[test]
     fn the_warm_up_report_belongs_to_the_warm_up_in_flight() {
         let dir = tempfile::tempdir().unwrap();
@@ -3241,8 +3358,9 @@ mod trim_tests {
         let replaced = state.begin_name_warm_for_test();
         let current = state.begin_name_warm_for_test();
         let report = state.name_warm_report().expect("a warm-up runs");
-        assert_eq!(report.state, "loading");
-        assert!(report.elapsed_ms.is_some(), "the envelope says how long it has run");
+        assert_eq!(report.status.state, "ready");
+        assert!(report.status.elapsed_ms.is_some(), "the envelope says how long it has run");
+        assert_eq!((report.chunks_done, report.chunks_total), (0, 0), "nothing planned yet");
 
         state.end_name_warm_for_test(replaced);
         assert!(state.name_warm_report().is_some(), "the replaced warm-up ended nothing");
@@ -3278,11 +3396,12 @@ mod trim_tests {
         workspace_with_modules(dir.path());
         let state = joined_state(dir.path());
 
-        let chunks = ready(state.read(|resident, _| resident.background_warm_chunks()));
+        let files = ready(state.read(|resident, _| resident.warm_plan_files()));
+        let chunks = DiagnosticsResident::background_warm_chunks(files);
 
         assert!(chunks.len() > 1, "{MODULES} modules fit no single background chunk");
         assert!(chunks.iter().all(|chunk| chunk.len() <= 64), "a chunk over the budget");
-        let mut files: Vec<FileId> = chunks.into_iter().flatten().collect();
+        let mut files: Vec<FileId> = chunks.into_iter().flatten().map(|(id, _)| id).collect();
         files.sort_by_key(|id| id.0);
         files.dedup();
         assert_eq!(files.len(), MODULES, "every file once");
@@ -3299,7 +3418,8 @@ mod trim_tests {
         cancel.cancel_all();
 
         let ran = ready(state.read_mut(|resident, _| {
-            let chunk = resident.background_warm_chunks().remove(0);
+            let files = resident.warm_plan_files();
+            let chunk = DiagnosticsResident::background_warm_chunks(files).remove(0);
             resident.warm_name_indexes_of(&chunk, &cancel)
         }));
 
