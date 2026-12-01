@@ -720,7 +720,7 @@ mod tests {
 
         let cancel = Arc::new(RequestCancel::default());
         cancel.cancel_all();
-        let session = ResidentSession { diag: state.clone(), cancel };
+        let session = ResidentSession { diag: state.clone(), cancel, in_task: false };
         let caught = salsa::Cancelled::catch(AssertUnwindSafe(|| {
             session.read(|resident, _, _| resident.file_count())
         }));
@@ -749,6 +749,7 @@ mod tests {
         let session = ResidentSession {
             diag: DiagnosticsState::for_workspace(dir.path().to_path_buf()),
             cancel: Arc::clone(&cancel),
+            in_task: false,
         };
 
         let caught = salsa::Cancelled::catch(AssertUnwindSafe(|| {
@@ -1141,8 +1142,11 @@ mod tests {
 
     fn bare_session(root: &std::path::Path) -> (DiagnosticsState, ResidentSession) {
         let state = DiagnosticsState::for_workspace(root.to_path_buf());
-        let session =
-            ResidentSession { diag: state.clone(), cancel: Arc::new(RequestCancel::default()) };
+        let session = ResidentSession {
+            diag: state.clone(),
+            cancel: Arc::new(RequestCancel::default()),
+            in_task: false,
+        };
         (state, session)
     }
 
@@ -1172,8 +1176,11 @@ mod tests {
     fn a_force_the_floor_declines_costs_one_wait_and_one_more_ask() {
         let dir = tempfile::tempdir().unwrap();
         let state = a_state_the_storm_guard_is_protecting(dir.path());
-        let session =
-            ResidentSession { diag: state.clone(), cancel: Arc::new(RequestCancel::default()) };
+        let session = ResidentSession {
+            diag: state.clone(),
+            cancel: Arc::new(RequestCancel::default()),
+            in_task: false,
+        };
         let reads = AtomicUsize::new(0);
 
         let started = Instant::now();
@@ -1214,7 +1221,11 @@ mod tests {
         let state = a_state_the_storm_guard_is_protecting(dir.path());
 
         let cancel = Arc::new(RequestCancel::default());
-        let session = ResidentSession { diag: state.clone(), cancel: Arc::clone(&cancel) };
+        let session = ResidentSession {
+            diag: state.clone(),
+            cancel: Arc::clone(&cancel),
+            in_task: false,
+        };
         // Fired by the probe just before the force, not by the read itself: a cancel raised
         // by the read lands before the stale-miss check and never reaches the window this
         // gate is about. From the probe it lands after that check, so the declined force
@@ -1242,6 +1253,7 @@ mod tests {
         let live = ResidentSession {
             diag: a_state_the_storm_guard_is_protecting(dir.path()),
             cancel: Arc::new(RequestCancel::default()),
+            in_task: false,
         };
         let reads = AtomicUsize::new(0);
         let _ = live.read_retrying_a_stale_miss(
@@ -1366,7 +1378,11 @@ mod tests {
         let state = DiagnosticsState::for_workspace(dir.path().to_path_buf());
 
         let cancel = Arc::new(RequestCancel::default());
-        let cancelled = ResidentSession { diag: state.clone(), cancel: Arc::clone(&cancel) };
+        let cancelled = ResidentSession {
+            diag: state.clone(),
+            cancel: Arc::clone(&cancel),
+            in_task: false,
+        };
         let reads = AtomicUsize::new(0);
         let _ = cancelled.read_retrying_a_stale_miss(
             || {
@@ -1379,8 +1395,11 @@ mod tests {
         assert_eq!(reads.load(AtomicOrdering::SeqCst), 1, "a cancelled call is not read twice");
         assert_eq!(state.forced_rescans(), 0, "and asks for no walk");
 
-        let live =
-            ResidentSession { diag: state.clone(), cancel: Arc::new(RequestCancel::default()) };
+        let live = ResidentSession {
+            diag: state.clone(),
+            cancel: Arc::new(RequestCancel::default()),
+            in_task: false,
+        };
         let reads = AtomicUsize::new(0);
         let _ = live.read_retrying_a_stale_miss(
             || {
@@ -1480,7 +1499,11 @@ mod tests {
     }
 
     fn session_over(state: &DiagnosticsState) -> ResidentSession {
-        ResidentSession { diag: state.clone(), cancel: Arc::new(RequestCancel::default()) }
+        ResidentSession {
+            diag: state.clone(),
+            cancel: Arc::new(RequestCancel::default()),
+            in_task: false,
+        }
     }
 
     /// The whole `references` answer for one name, as the handler computes it.

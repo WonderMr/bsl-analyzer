@@ -721,7 +721,6 @@ impl DiagnosticsState {
         self.finish_name_warm(epoch, None);
     }
 
-
     /// State the retry schedule this handle runs with, for a test whose subject is the
     /// pacing rather than the number it starts from. The pacing lives in the STATE, so this
     /// reaches the loader, the sweeper and every clone — a handle-level setting would be
