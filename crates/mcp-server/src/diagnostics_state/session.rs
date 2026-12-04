@@ -1221,11 +1221,8 @@ mod tests {
         let state = a_state_the_storm_guard_is_protecting(dir.path());
 
         let cancel = Arc::new(RequestCancel::default());
-        let session = ResidentSession {
-            diag: state.clone(),
-            cancel: Arc::clone(&cancel),
-            in_task: false,
-        };
+        let session =
+            ResidentSession { diag: state.clone(), cancel: Arc::clone(&cancel), in_task: false };
         // Fired by the probe just before the force, not by the read itself: a cancel raised
         // by the read lands before the stale-miss check and never reaches the window this
         // gate is about. From the probe it lands after that check, so the declined force
@@ -1378,11 +1375,8 @@ mod tests {
         let state = DiagnosticsState::for_workspace(dir.path().to_path_buf());
 
         let cancel = Arc::new(RequestCancel::default());
-        let cancelled = ResidentSession {
-            diag: state.clone(),
-            cancel: Arc::clone(&cancel),
-            in_task: false,
-        };
+        let cancelled =
+            ResidentSession { diag: state.clone(), cancel: Arc::clone(&cancel), in_task: false };
         let reads = AtomicUsize::new(0);
         let _ = cancelled.read_retrying_a_stale_miss(
             || {

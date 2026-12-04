@@ -1087,7 +1087,7 @@ mod tests {
                         "actions": [],
                         "name": "references",
                         "note": "one of `symbol` or `path` with `line` and/or `line_content` is required; opt-in — a launch has to name it with `--enable-tool references`",
-                        "output_schema_fingerprint": "blake3:f073c610fc16736b0e2b473fa7d243962760bbf764d196837921382f2d9eb05c",
+                        "output_schema_fingerprint": "blake3:2fa103b7e6261d163530b836e3fb5ac2a960719d7ec39cae9e847ce99293e0be",
                         "output_schema_version": "1",
                         "params": [
                           {
