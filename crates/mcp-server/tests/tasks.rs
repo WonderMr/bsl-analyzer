@@ -196,6 +196,9 @@ fn held_stand() -> HeldStand {
     let root = stage(HELD_STAND_CALLERS, 1);
     let hold = BuildHold::plant(root.path());
     let server = server_for(root.path());
+    // Eager, so the name-index warm-up is running when a task's body starts: the body must
+    // still hand back the answer, not the warm-up's envelope.
+    server.0.shared_state().warm_reference_indexes_eagerly(&[TOOL.to_owned()]);
     HeldStand { hold, server, _root: root }
 }
 

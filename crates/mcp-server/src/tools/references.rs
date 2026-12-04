@@ -1292,16 +1292,40 @@ pub(crate) struct ReferencesLoading {
     elapsed_ms: Option<u64>,
     /// Why the build failed, when it did.
     error: Option<String>,
-    /// Milliseconds until the next attempt at a failed build; `None` while one is running.
+    /// When to ask again: milliseconds until the next attempt at a failed build, or the time
+    /// the name-index warm-up still needs at its pace so far (`phase: name_indexes`); `None`
+    /// while a build runs.
     retry_after_ms: Option<u64>,
     /// Consecutive failed attempts behind the failure being retried, when there is one.
     attempts: Option<u64>,
     /// How long ago that failure was published.
     failed_age_ms: Option<u64>,
-    /// `platform_help` while the server is still loading the platform help, which every
-    /// walk reads; `status` is then `loading` whatever the resident's own state.
-    phase: Option<String>,
+    /// What holds the answer back when it is not the resident's own build: `platform_help`
+    /// while the server is still loading the platform help, which every walk reads;
+    /// `name_indexes` while the name indexes `references` folds are built in the background
+    /// over a resident that is otherwise ready (`metadata` status says `ready` then, so this
+    /// call itself is the one to retry). `status` is `loading` whatever the resident's own
+    /// state.
+    phase: Option<ReferencesLoadingPhase>,
+    /// How far the name-index warm-up has got, with `phase: name_indexes`.
+    progress: Option<WarmUpProgress>,
 }
+
+/// The chunks of the name-index warm-up: `chunks_total` is zero until it has planned them.
+#[derive(Deserialize, JsonSchema, Serialize)]
+#[allow(dead_code, reason = "schema-only shape published by tools/list")]
+pub(crate) struct WarmUpProgress {
+    chunks_done: u64,
+    chunks_total: u64,
+}
+
+crate::wire_enum!(ReferencesLoadingPhase {
+    PlatformHelp => "platform_help",
+    NameIndexes => "name_indexes",
+});
+
+/// The wire value of `phase` while the name indexes warm.
+pub(crate) const NAME_INDEXES_PHASE: &str = "name_indexes";
 
 crate::wire_enum!(LoadingSchemaVersion { V1 => "1" });
 // `loading` while a build runs; `failed` when the resident this envelope is about could not
@@ -1325,6 +1349,29 @@ pub(crate) fn loading(report: &crate::diagnostics_state::StatusReport) -> CallTo
     let detail = crate::tools::resident::not_ready_detail(report, "`metadata` status");
     let mut body = crate::tools::resident::loading_body(report, &detail);
     body["schema_version"] = json!("1");
+    structured(body)
+}
+
+/// The `detail` of [`warming`]. The resident is ready while the name indexes build, so
+/// `metadata` status already says `ready` there: pointing at it would send the caller to a
+/// probe that cannot tell it when to come back.
+pub(crate) const WARMING_DETAIL: &str =
+    "the name indexes `references` reads are building in the background after the resident; \
+     `metadata` status already says ready, so retry `references` itself";
+
+/// The envelope `references` answers while the background warm-up builds its name indexes:
+/// the same shape as [`loading`], marked with the phase, the pace and the progress of this
+/// wait. `state` stays the resident's own, `ready`: it is the warm-up that is not.
+pub(crate) fn warming(warm: &crate::diagnostics_state::NameWarmReport) -> CallToolResult {
+    let mut body = crate::tools::resident::loading_body(&warm.status, WARMING_DETAIL);
+    body["schema_version"] = json!("1");
+    body["status"] = json!("loading");
+    body["phase"] = json!(NAME_INDEXES_PHASE);
+    body["retry_after_ms"] = json!(warm.retry_after_ms);
+    body["progress"] = json!({
+        "chunks_done": warm.chunks_done,
+        "chunks_total": warm.chunks_total,
+    });
     structured(body)
 }
 
@@ -1474,6 +1521,38 @@ mod tests {
             "a body carrying an outcome and a freshness is an ANSWER by shape; if it still \
              reads as an envelope, the two are indistinguishable and the union proves nothing",
         );
+    }
+
+    /// The warm-up's envelope is a body the tool publishes: it validates against the schema
+    /// `tools/list` serves and parses into the envelope's branch, with its phase, its pace and
+    /// its progress, and with the resident's own `ready` left as its state.
+    #[test]
+    fn the_warm_up_envelope_is_published_with_its_phase_pace_and_progress() {
+        let mut status = building_report();
+        status.state = "ready";
+        let warm = crate::diagnostics_state::NameWarmReport {
+            status,
+            chunks_done: 3,
+            chunks_total: 116,
+            retry_after_ms: 2_500,
+        };
+        let body = warming(&warm).structured_content.expect("the envelope is structured");
+
+        assert_eq!(body["status"], "loading", "{body}");
+        assert_eq!(body["state"], "ready", "{body}");
+        assert_eq!(body["phase"], NAME_INDEXES_PHASE, "{body}");
+        assert_eq!(body["detail"], WARMING_DETAIL, "{body}");
+        assert_eq!(body["retry_after_ms"], 2_500, "{body}");
+        assert_eq!(body["progress"], json!({"chunks_done": 3, "chunks_total": 116}), "{body}");
+
+        let schema = Value::Object((*references_output_schema()).clone());
+        let validator = jsonschema::validator_for(&schema).expect("the published schema compiles");
+        if let Err(error) = validator.validate(&body) {
+            panic!("{body} is not a body the tool publishes: {error}");
+        }
+        let parsed = serde_json::from_value::<ReferencesOutput>(body.clone())
+            .unwrap_or_else(|e| panic!("the envelope parses into the published type: {e}"));
+        assert!(matches!(parsed, ReferencesOutput::Loading(_)), "{body}");
     }
 
     /// The kinds this tool publishes are spelled the way `symbol_info` spells them.

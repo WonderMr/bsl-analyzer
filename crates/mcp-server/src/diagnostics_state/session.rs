@@ -69,6 +69,9 @@ pub(crate) enum CallOutcome<T> {
 pub(crate) struct ResidentSession {
     diag: DiagnosticsState,
     cancel: Arc<RequestCancel>,
+    /// The call runs as an MCP task: its caller waits for the answer instead of retrying, so
+    /// an envelope that says "come back" would be the task's result.
+    in_task: bool,
 }
 
 impl ResidentSession {
@@ -269,6 +272,25 @@ impl ResidentSession {
         self.diag.status_report()
     }
 
+    /// Whether this `references` call answers the name-index warm-up's envelope instead of
+    /// warming the indexes itself ([`DiagnosticsState::name_warm_holds`]). Asked inside the
+    /// read that would warm them; a task never holds, since its caller waits for the answer.
+    pub(crate) fn name_warm_holds(&self) -> bool {
+        self.diag.name_warm_holds(self.in_task)
+    }
+
+    /// What the `references` envelope says while the background name-index warm-up runs
+    /// ([`DiagnosticsState::name_warm_report`]), `None` otherwise.
+    ///
+    /// A cancelled request unwinds here, as it does at a read: the envelope is an answer,
+    /// and a cancelled call is never handed one.
+    pub(crate) fn name_warm_report(&self) -> Option<super::lifecycle::NameWarmReport> {
+        if self.cancel.is_cancelled() {
+            std::panic::resume_unwind(Box::new(salsa::Cancelled::Local));
+        }
+        self.diag.name_warm_report()
+    }
+
     /// The answer to a read that came back `Failed`, taken from ONE lifecycle snapshot.
     ///
     /// The read and the snapshot are two moments, and the state can move on between them: a
@@ -298,8 +320,35 @@ where
     F: FnOnce(&ResidentSession) -> T + Send + 'static,
     T: Send + 'static,
 {
+    resident_call_as(diag, ct, false, body).await
+}
+
+/// [`resident_call`] for the body of an MCP task, whose caller waits for the answer: a body
+/// that would answer "come back later" does the work instead.
+pub(crate) async fn resident_task_call<T, F>(
+    diag: DiagnosticsState,
+    ct: tokio_util::sync::CancellationToken,
+    body: F,
+) -> CallOutcome<T>
+where
+    F: FnOnce(&ResidentSession) -> T + Send + 'static,
+    T: Send + 'static,
+{
+    resident_call_as(diag, ct, true, body).await
+}
+
+async fn resident_call_as<T, F>(
+    diag: DiagnosticsState,
+    ct: tokio_util::sync::CancellationToken,
+    in_task: bool,
+    body: F,
+) -> CallOutcome<T>
+where
+    F: FnOnce(&ResidentSession) -> T + Send + 'static,
+    T: Send + 'static,
+{
     let cancel = Arc::new(RequestCancel::default());
-    let session = ResidentSession { diag, cancel: Arc::clone(&cancel) };
+    let session = ResidentSession { diag, cancel: Arc::clone(&cancel), in_task };
 
     let join = tokio::task::spawn_blocking(move || {
         match salsa::Cancelled::catch(AssertUnwindSafe(|| body(&session))) {
@@ -671,7 +720,7 @@ mod tests {
 
         let cancel = Arc::new(RequestCancel::default());
         cancel.cancel_all();
-        let session = ResidentSession { diag: state.clone(), cancel };
+        let session = ResidentSession { diag: state.clone(), cancel, in_task: false };
         let caught = salsa::Cancelled::catch(AssertUnwindSafe(|| {
             session.read(|resident, _, _| resident.file_count())
         }));
@@ -700,6 +749,7 @@ mod tests {
         let session = ResidentSession {
             diag: DiagnosticsState::for_workspace(dir.path().to_path_buf()),
             cancel: Arc::clone(&cancel),
+            in_task: false,
         };
 
         let caught = salsa::Cancelled::catch(AssertUnwindSafe(|| {
@@ -1092,8 +1142,11 @@ mod tests {
 
     fn bare_session(root: &std::path::Path) -> (DiagnosticsState, ResidentSession) {
         let state = DiagnosticsState::for_workspace(root.to_path_buf());
-        let session =
-            ResidentSession { diag: state.clone(), cancel: Arc::new(RequestCancel::default()) };
+        let session = ResidentSession {
+            diag: state.clone(),
+            cancel: Arc::new(RequestCancel::default()),
+            in_task: false,
+        };
         (state, session)
     }
 
@@ -1123,8 +1176,11 @@ mod tests {
     fn a_force_the_floor_declines_costs_one_wait_and_one_more_ask() {
         let dir = tempfile::tempdir().unwrap();
         let state = a_state_the_storm_guard_is_protecting(dir.path());
-        let session =
-            ResidentSession { diag: state.clone(), cancel: Arc::new(RequestCancel::default()) };
+        let session = ResidentSession {
+            diag: state.clone(),
+            cancel: Arc::new(RequestCancel::default()),
+            in_task: false,
+        };
         let reads = AtomicUsize::new(0);
 
         let started = Instant::now();
@@ -1165,7 +1221,8 @@ mod tests {
         let state = a_state_the_storm_guard_is_protecting(dir.path());
 
         let cancel = Arc::new(RequestCancel::default());
-        let session = ResidentSession { diag: state.clone(), cancel: Arc::clone(&cancel) };
+        let session =
+            ResidentSession { diag: state.clone(), cancel: Arc::clone(&cancel), in_task: false };
         // Fired by the probe just before the force, not by the read itself: a cancel raised
         // by the read lands before the stale-miss check and never reaches the window this
         // gate is about. From the probe it lands after that check, so the declined force
@@ -1193,6 +1250,7 @@ mod tests {
         let live = ResidentSession {
             diag: a_state_the_storm_guard_is_protecting(dir.path()),
             cancel: Arc::new(RequestCancel::default()),
+            in_task: false,
         };
         let reads = AtomicUsize::new(0);
         let _ = live.read_retrying_a_stale_miss(
@@ -1317,7 +1375,8 @@ mod tests {
         let state = DiagnosticsState::for_workspace(dir.path().to_path_buf());
 
         let cancel = Arc::new(RequestCancel::default());
-        let cancelled = ResidentSession { diag: state.clone(), cancel: Arc::clone(&cancel) };
+        let cancelled =
+            ResidentSession { diag: state.clone(), cancel: Arc::clone(&cancel), in_task: false };
         let reads = AtomicUsize::new(0);
         let _ = cancelled.read_retrying_a_stale_miss(
             || {
@@ -1330,8 +1389,11 @@ mod tests {
         assert_eq!(reads.load(AtomicOrdering::SeqCst), 1, "a cancelled call is not read twice");
         assert_eq!(state.forced_rescans(), 0, "and asks for no walk");
 
-        let live =
-            ResidentSession { diag: state.clone(), cancel: Arc::new(RequestCancel::default()) };
+        let live = ResidentSession {
+            diag: state.clone(),
+            cancel: Arc::new(RequestCancel::default()),
+            in_task: false,
+        };
         let reads = AtomicUsize::new(0);
         let _ = live.read_retrying_a_stale_miss(
             || {
@@ -1431,7 +1493,11 @@ mod tests {
     }
 
     fn session_over(state: &DiagnosticsState) -> ResidentSession {
-        ResidentSession { diag: state.clone(), cancel: Arc::new(RequestCancel::default()) }
+        ResidentSession {
+            diag: state.clone(),
+            cancel: Arc::new(RequestCancel::default()),
+            in_task: false,
+        }
     }
 
     /// The whole `references` answer for one name, as the handler computes it.

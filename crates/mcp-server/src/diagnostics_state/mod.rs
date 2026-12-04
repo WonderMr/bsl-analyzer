@@ -41,11 +41,11 @@ pub(crate) mod test_support;
 mod types;
 mod workspace_sweep;
 
-pub(crate) use lifecycle::{lock_recover, DiagnosticsState};
+pub(crate) use lifecycle::{lock_recover, DiagnosticsState, NameWarmReport};
 pub(crate) use resident::{
     computation_config, deferred_scope, diagnostic_survives_authors, DiagnosticsResident,
 };
-pub(crate) use session::{resident_call, CallOutcome, ResidentSession};
+pub(crate) use session::{resident_call, resident_task_call, CallOutcome, ResidentSession};
 pub(crate) use snapshot::ResidentModuleSnapshotSource;
 #[allow(
     unused_imports,
