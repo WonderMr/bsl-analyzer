@@ -162,6 +162,19 @@ impl ResidentSession {
         self.diag.read_mut(|resident, generation| f(resident, generation))
     }
 
+    /// [`Self::read_fanout`] for a read that decides on the lifecycle as well: `f` also gets
+    /// what the resident lock says about it, read in the same hold
+    /// ([`DiagnosticsState::read_deciding`]).
+    fn read_fanout_deciding<T>(
+        &self,
+        f: impl FnOnce(&mut DiagnosticsResident, super::lifecycle::ReadLifecycle) -> T,
+    ) -> ResidentOutcome<T> {
+        if self.cancel.is_cancelled() {
+            std::panic::resume_unwind(Box::new(salsa::Cancelled::Local));
+        }
+        self.diag.read_deciding(|resident, _, lifecycle| f(resident, lifecycle))
+    }
+
     /// A read on an EMPTY database this request owns, for the answer a tool still
     /// serves when the resident is not there to answer it — the platform surface is in
     /// every handle, resident or not.
@@ -292,11 +305,8 @@ impl ResidentSession {
         for _ in 0..DECISIONS {
             #[cfg(test)]
             self.diag.fire_name_warm_decision_probe();
-            // Read before the read below: the reload state lives behind the resident lock that
-            // read holds, and that lock is not reentrant.
-            let reload_running = self.diag.reload_running();
-            let held = self.read_fanout(|resident, _| {
-                if self.diag.name_warm_holds(self.in_task, reload_running) {
+            let held = self.read_fanout_deciding(|resident, lifecycle| {
+                if self.diag.name_warm_holds(self.in_task, lifecycle) {
                     return true;
                 }
                 self.warm_name_indexes(resident);

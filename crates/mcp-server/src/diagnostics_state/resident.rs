@@ -3228,10 +3228,14 @@ mod trim_tests {
     }
 
     /// Whether a plain `references` call over `state` answers the warm-up's envelope, asked
-    /// the way the call asks: inside a read, with the reload state read before it.
+    /// the way the call asks: inside a read, with the lifecycle that read's lock reports.
     fn asks_and_holds(state: &DiagnosticsState) -> bool {
-        let reload_running = state.reload_running();
-        ready(state.read(|_, _| state.name_warm_holds(false, reload_running)))
+        asks_as(state, false)
+    }
+
+    /// [`asks_and_holds`] for a call that runs as a task (`in_task`) or not.
+    fn asks_as(state: &DiagnosticsState, in_task: bool) -> bool {
+        ready(state.read_deciding(|_, _, lifecycle| state.name_warm_holds(in_task, lifecycle)))
     }
 
     /// The eager launch, asked before the build: the warm-up runs after the publication
@@ -3374,6 +3378,32 @@ mod trim_tests {
         assert!(!asks_and_holds(&state), "over warm indexes the call answers itself");
     }
 
+    /// A full reload holds a `references` call only within the bound of the wait: a reload
+    /// that never ends would otherwise keep every call on the envelope. With no warm-up timed
+    /// yet, the bound is the time a build may run, and past it the call warms the indexes
+    /// itself, the resident the reload replaces included.
+    #[test]
+    fn a_reload_that_outlasts_the_wait_leaves_the_call_to_warm_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        workspace_with_modules(dir.path());
+        let state = joined_state(dir.path());
+        state.warm_small_residents_for_test();
+        lock_inner(&state.inner).reload = ReloadState::Running;
+
+        assert!(asks_and_holds(&state), "the first ask opens a warm-up");
+        wait_until("the reload stops the warm-up", || {
+            if state.name_warm_stopped_for_reload_for_test() {
+                Ok(())
+            } else {
+                Err(state.name_warm_cancel_for_test().is_some())
+            }
+        });
+        assert!(asks_and_holds(&state), "within the bound the call waits for the reload");
+        state.with_build_timeout_for_test(std::time::Duration::ZERO);
+        assert!(!asks_and_holds(&state), "past it the call warms the indexes itself");
+        lock_inner(&state.inner).reload = ReloadState::Idle;
+    }
+
     /// A `references` call that warmed the indexes inside its read marks its publication
     /// warm, so neither a later call nor an eager ask opens a warm-up over indexes that are
     /// warm already: it would answer an envelope for nothing, and time a warm-up over memos.
@@ -3404,8 +3434,8 @@ mod trim_tests {
         let state = joined_state(dir.path());
         let running = state.begin_name_warm_for_test();
 
-        assert!(!state.name_warm_holds(true, false), "a task warms what is left itself");
-        assert!(state.name_warm_holds(false, false), "the control: a plain call holds");
+        assert!(!asks_as(&state, true), "a task warms what is left itself");
+        assert!(asks_and_holds(&state), "the control: a plain call holds");
         state.end_name_warm_for_test(running);
     }
 

@@ -199,9 +199,10 @@ pub(super) struct NameWarm {
     /// `references` call that warmed them inside its read.
     warmed: Option<u64>,
     /// Where the warm-up over the publication served now stood when a full reload stopped it.
-    /// `references` waits for that reload instead of warming the resident it replaces inside
-    /// the call: the reload's publication warms the new resident, and a reload that ends
-    /// without one leaves the next call to open the warm-up again.
+    /// Within the bound of the wait, `references` waits for that reload instead of warming
+    /// the resident it replaces inside the call: the reload's publication warms the new
+    /// resident, and a reload that ends without one leaves the next call to open the warm-up
+    /// again. The wait the stopped warm-up was part of goes on through the reload.
     reload_stop: Option<ReloadStop>,
     /// Bumped by every warm-up that starts. A warm-up ends the flag only under its own epoch,
     /// so one that a newer warm-up replaced cannot end the newer one's.
@@ -209,9 +210,11 @@ pub(super) struct NameWarm {
     /// When the warm-up in flight started; `None` when none is running.
     since: Option<Instant>,
     /// When the wait that the warm-up in flight continues began: kept when a warm-up replaces
-    /// a running one, so the bound on the wait counts all of it.
+    /// a running one, and through a full reload that stopped one, so the bound on the wait
+    /// counts all of it.
     waiting_since: Option<Instant>,
-    /// Warm-ups replaced by a newer one since that wait began.
+    /// Warm-ups replaced by a newer one, or answered by one after a reload stopped them,
+    /// since that wait began.
     replaced: u32,
     /// How long the last fresh warm-up that ran to its end took: the yardstick of the bound.
     last_full: Option<Duration>,
@@ -250,10 +253,23 @@ enum WarmEnd {
 /// parse in a few seconds.
 const NAME_WARM_MIN_FILES: usize = 1_000;
 
-/// How many warm-ups a newer publication may replace while `references` waits before the
-/// call stops waiting and warms the indexes itself: publications that come faster than a
-/// warm-up would otherwise keep every call on the envelope.
+/// How many warm-ups a newer publication may replace, or answer after a full reload stopped
+/// them, while `references` waits before the call stops waiting and warms the indexes itself:
+/// publications and reloads that come faster than a warm-up would otherwise keep every call
+/// on the envelope.
 const MAX_REPLACED_WARM_UPS: u32 = 2;
+
+/// What the resident lock says about the lifecycle when a read runs, for a decision taken
+/// inside that read: read under the same hold, after the read's own drift poll, it cannot be
+/// older than the resident the read serves, a reload that poll started included.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ReadLifecycle {
+    /// A full reload is building the resident that replaces the one read.
+    pub(crate) reload_running: bool,
+    /// How long a build may run: the bound of a `references` wait while no warm-up has been
+    /// timed yet.
+    pub(crate) build_timeout: Duration,
+}
 
 impl NameWarm {
     fn new() -> Self {
@@ -267,12 +283,13 @@ impl NameWarm {
 
     /// Open a warm-up over the publication served now: a new epoch, its clock and its
     /// cancellation. The warm-up this one replaces, if any, is cancelled, and the wait it
-    /// was part of goes on. A warm-up that a reload stopped is answered by this one.
+    /// was part of goes on. A warm-up that a reload stopped is answered by this one, and its
+    /// wait goes on as well.
     fn open(&mut self) -> (u64, Arc<RequestCancel>) {
         if let Some(replaced) = self.cancel.take() {
             replaced.cancel_all();
         }
-        if self.since.is_some() {
+        if self.waiting_since.is_some() {
             self.replaced = self.replaced.saturating_add(1);
         } else {
             self.waiting_since = Some(Instant::now());
@@ -292,15 +309,16 @@ impl NameWarm {
 
     /// Whether `references` has waited on warm-ups long enough to warm the indexes itself:
     /// [`MAX_REPLACED_WARM_UPS`] of them replaced, or twice the time a whole warm-up last
-    /// took.
-    fn wait_exhausted(&self) -> bool {
+    /// took. Before any warm-up has been timed, `untimed` bounds the wait instead: a full
+    /// reload the wait goes on through has no warm-up of its own to end it.
+    fn wait_exhausted(&self, untimed: Duration) -> bool {
         if self.replaced >= MAX_REPLACED_WARM_UPS {
             return true;
         }
-        match (self.waiting_since, self.last_full) {
-            (Some(since), Some(full)) => since.elapsed() > full.saturating_mul(2),
-            _ => false,
-        }
+        let Some(since) = self.waiting_since else {
+            return false;
+        };
+        since.elapsed() > self.last_full.map_or(untimed, |full| full.saturating_mul(2))
     }
 
     /// The reload stop of the publication served now, if its warm-up was stopped by one.
@@ -308,16 +326,23 @@ impl NameWarm {
         self.reload_stop.filter(|stop| stop.publication == self.publication)
     }
 
-    /// End the warm-up in flight: its flag, its cancellation and the wait it was part of.
-    /// One that ran to its end marks its publication warm; a fresh one also sets the
-    /// yardstick of the bound. One that a reload stopped records where it stood.
+    /// End the wait on warm-ups: its clock, its count and the reload stop it went on through.
+    fn end_wait(&mut self) {
+        self.waiting_since = None;
+        self.replaced = 0;
+        self.reload_stop = None;
+    }
+
+    /// End the warm-up in flight: its flag and its cancellation. One that ran to its end
+    /// marks its publication warm, and a fresh one also sets the yardstick of the bound. One
+    /// that a reload stopped records where it stood, and the wait it was part of goes on
+    /// through the reload; any other end ends that wait too.
     fn finish(&mut self, end: WarmEnd) {
         let started = self.since.take();
         self.cancel = None;
-        self.waiting_since = None;
-        self.replaced = 0;
         match end {
             WarmEnd::Ran(took) => {
+                self.end_wait();
                 self.warmed = self.opened_for;
                 if self.fresh {
                     self.last_full = Some(took);
@@ -325,12 +350,15 @@ impl NameWarm {
             }
             WarmEnd::StoppedForReload => {
                 let (chunks_done, chunks_total) = (self.chunks_done, self.chunks_total);
-                if let (Some(publication), Some(started)) = (self.opened_for, started) {
-                    let stop = ReloadStop { publication, started, chunks_done, chunks_total };
-                    self.reload_stop = Some(stop);
+                match (self.opened_for, started) {
+                    (Some(publication), Some(started)) => {
+                        let stop = ReloadStop { publication, started, chunks_done, chunks_total };
+                        self.reload_stop = Some(stop);
+                    }
+                    _ => self.end_wait(),
                 }
             }
-            WarmEnd::Stopped => {}
+            WarmEnd::Stopped => self.end_wait(),
         }
     }
 }
@@ -1176,6 +1204,12 @@ impl DiagnosticsState {
     /// A lifecycle snapshot for the `status` action and the enriched `loading` envelope.
     pub(crate) fn status_report(&self) -> StatusReport {
         let inner = lock_inner(&self.inner);
+        self.status_report_of(&inner)
+    }
+
+    /// [`Self::status_report`] of an `inner` the caller holds, for a report that pairs it
+    /// with state read under the same hold.
+    fn status_report_of(&self, inner: &Inner) -> StatusReport {
         let (state, files) = match &inner.status {
             DiagnosticsStatus::Disabled => ("disabled", None),
             DiagnosticsStatus::Idle => ("idle", None),
@@ -1198,7 +1232,7 @@ impl DiagnosticsState {
         // nothing is being retried").
         let retry_after_ms = match &inner.status {
             DiagnosticsStatus::Failed(_) => {
-                inner.failed_at.map(|_| retry_wait(&inner, now).map_or(0, millis))
+                inner.failed_at.map(|_| retry_wait(inner, now).map_or(0, millis))
             }
             _ => None,
         };
@@ -1349,28 +1383,32 @@ impl DiagnosticsState {
     /// answers its envelope. While a full reload builds the resident that replaces this one
     /// and the warm-up over this one stopped for it, the call answers the envelope too: the
     /// reload's publication warms the new resident, and a reload that ends without one gets
-    /// the warm-up opened again here. `reload_running` says whether a reload runs; the
-    /// caller reads it before the read, since the reload state lives behind the resident lock
-    /// this is asked under.
+    /// the warm-up opened again here. `lifecycle` is what the resident lock says, read in the
+    /// same hold (see [`Self::read_deciding`]): a snapshot taken before the read would miss a
+    /// reload that the read's own drift poll started.
     ///
     /// The call warms the rest itself when the indexes are warm already, when `in_task` says
     /// its caller waits for the answer instead of retrying, when the wait has outlasted its
     /// bound, when the resident is too small to be worth a warm-up, and when the warm-up
     /// opened for this resident ended without running to its end for any reason but a
-    /// reload.
-    pub(crate) fn name_warm_holds(&self, in_task: bool, reload_running: bool) -> bool {
+    /// reload. The bound holds through a reload as well: a reload that never ends would
+    /// otherwise keep every call on the envelope, so past it the call warms the resident it
+    /// reads even while a reload replaces it.
+    pub(crate) fn name_warm_holds(&self, in_task: bool, lifecycle: ReadLifecycle) -> bool {
         let opened = {
             let mut warm = lock_recover(&self.name_warm);
             warm.wanted = true;
             if in_task || warm.warmed == Some(warm.publication) {
                 return false;
             }
-            if warm.since.is_some() {
-                return !warm.wait_exhausted();
-            }
             let stopped_for_reload = warm.reload_stop_of_publication().is_some();
-            if stopped_for_reload && reload_running {
-                return true;
+            if warm.since.is_some() || stopped_for_reload {
+                if warm.wait_exhausted(lifecycle.build_timeout) {
+                    return false;
+                }
+                if warm.since.is_some() || lifecycle.reload_running {
+                    return true;
+                }
             }
             if !warm.worth_a_warm_up()
                 || (warm.opened_for == Some(warm.publication) && !stopped_for_reload)
@@ -1386,17 +1424,28 @@ impl DiagnosticsState {
     }
 
     /// Mark the publication served now warm: a `references` call warmed every file of it
-    /// inside its read. Called from that read, so no publication can come between.
+    /// inside its read. Called from that read, so no publication can come between. The call
+    /// has its answer, so a wait that no warm-up carries on ends here; a warm-up in flight
+    /// ends its own at its next chunk.
     pub(crate) fn note_name_indexes_warm(&self) {
         let mut warm = lock_recover(&self.name_warm);
         warm.warmed = Some(warm.publication);
+        if warm.since.is_none() {
+            warm.end_wait();
+        }
     }
 
     /// While a background name-index warm-up runs over a ready resident, or a full reload
     /// runs that stopped it, what the `references` envelope says about the wait. `None` when
     /// neither holds, and when the resident itself is not ready: then the read reports the
     /// resident's own state.
+    ///
+    /// The lifecycle and the warm-up are read under one hold of both locks, in their order
+    /// (`inner`, then `name_warm`): a reload that ended or published between two separate
+    /// reads would pair one publication's warm-up with the next one's resident, or answer the
+    /// envelope of a reload that is over.
     pub(crate) fn name_warm_report(&self) -> Option<NameWarmReport> {
+        let inner = lock_inner(&self.inner);
         let (since, chunks_done, chunks_total, waits_for_reload) = {
             let warm = lock_recover(&self.name_warm);
             match (warm.since, warm.reload_stop_of_publication()) {
@@ -1405,10 +1454,11 @@ impl DiagnosticsState {
                 (None, None) => return None,
             }
         };
-        if waits_for_reload && !self.reload_running() {
+        if waits_for_reload && inner.reload != ReloadState::Running {
             return None;
         }
-        let mut status = self.status_report();
+        let mut status = self.status_report_of(&inner);
+        drop(inner);
         if status.state != "ready" {
             return None;
         }
@@ -1452,6 +1502,11 @@ impl DiagnosticsState {
         warm.publication = warm.publication.wrapping_add(1);
         warm.files = files;
         if !warm.wanted || !warm.worth_a_warm_up() || self.shutdown.load(Ordering::SeqCst) {
+            // No warm-up answers the one a reload stopped, so nothing is waited on: a later
+            // call starts a wait of its own rather than inherit this one's clock.
+            if warm.since.is_none() {
+                warm.end_wait();
+            }
             return None;
         }
         let (epoch, cancel) = warm.open();
@@ -1611,6 +1666,17 @@ impl DiagnosticsState {
     where
         F: FnOnce(&mut DiagnosticsResident, u64) -> R,
     {
+        self.read_deciding(|resident, generation, _| f(resident, generation))
+    }
+
+    /// [`Self::read_mut`] for a read that decides on the lifecycle as well: `f` also gets
+    /// what the resident lock says about it, read in the hold `f` runs in. That is after this
+    /// read's own drift poll, which can start a full reload, and `f` may not lock `inner` to
+    /// ask, so a state read anywhere else would be older than the resident `f` reads.
+    pub(crate) fn read_deciding<F, R>(&self, f: F) -> ResidentOutcome<R>
+    where
+        F: FnOnce(&mut DiagnosticsResident, u64, ReadLifecycle) -> R,
+    {
         *lock_recover(&self.last_access) = Instant::now();
         // Freshness is handled before taking the lock: an incremental apply needs the
         // same mutex and it is non-reentrant. A full rebuild runs off-thread and this
@@ -1645,12 +1711,16 @@ impl DiagnosticsState {
         let mut inner = lock_inner(&self.inner);
         let inner: &mut Inner = &mut inner;
         let generation = inner.generation;
+        let lifecycle = ReadLifecycle {
+            reload_running: inner.reload == ReloadState::Running,
+            build_timeout: inner.pacing.build_timeout,
+        };
         match &inner.status {
             DiagnosticsStatus::Ready { .. } => {
                 let freshness = compute_freshness(inner, scan.as_ref());
                 match inner.resident.as_mut() {
                     Some(resident) => {
-                        let result = f(resident, generation);
+                        let result = f(resident, generation, lifecycle);
                         // After the read: its database clone is gone, so the trim never
                         // waits on this request's own handle.
                         resident.trim_after_read();
@@ -2560,17 +2630,60 @@ mod tests {
     fn the_wait_on_warm_ups_is_bounded_by_replacements_and_by_the_last_full_warm_up() {
         let mut warm = NameWarm::default();
         warm.open();
-        assert!(!warm.wait_exhausted(), "a first warm-up is waited on");
+        assert!(!warm.wait_exhausted(UNTIMED), "a first warm-up is waited on");
         warm.open();
-        assert!(!warm.wait_exhausted(), "one replaced warm-up is still waited on");
+        assert!(!warm.wait_exhausted(UNTIMED), "one replaced warm-up is still waited on");
         warm.open();
-        assert!(warm.wait_exhausted(), "two replaced warm-ups end the wait");
+        assert!(warm.wait_exhausted(UNTIMED), "two replaced warm-ups end the wait");
 
         let last_full = Some(Duration::from_millis(1));
         let mut warm = NameWarm { last_full, ..NameWarm::default() };
         warm.open();
         std::thread::sleep(Duration::from_millis(20));
-        assert!(warm.wait_exhausted(), "twice the last full warm-up ends the wait");
+        assert!(warm.wait_exhausted(UNTIMED), "twice the last full warm-up ends the wait");
+    }
+
+    /// No bound of its own for a wait with no warm-up timed yet.
+    const UNTIMED: Duration = Duration::MAX;
+
+    /// Before any warm-up has been timed, the bound it is given stands in for the yardstick;
+    /// a warm-up timed since replaces it.
+    #[test]
+    fn a_wait_with_no_warm_up_timed_yet_is_bounded_by_what_it_is_given() {
+        let mut warm = NameWarm::default();
+        warm.open();
+        let back = Instant::now().checked_sub(Duration::from_secs(2));
+        warm.waiting_since = Some(back.expect("the clock reaches two seconds back"));
+        assert!(warm.wait_exhausted(Duration::from_secs(1)), "it outlasted its bound");
+        assert!(!warm.wait_exhausted(Duration::from_secs(3_600)), "the control: within it");
+
+        warm.last_full = Some(Duration::from_secs(3_600));
+        assert!(!warm.wait_exhausted(Duration::from_secs(1)), "a timed warm-up is the yardstick");
+    }
+
+    /// The wait goes on through a full reload: a warm-up the reload stopped keeps its clock,
+    /// and the warm-up opened after it counts as one more that the wait went through. Reloads
+    /// that keep stopping warm-ups end the wait as replacements do; a warm-up that runs to its
+    /// end ends it.
+    #[test]
+    fn a_wait_goes_on_through_the_reloads_that_stop_its_warm_ups() {
+        let mut warm = NameWarm::default();
+        warm.open();
+        let began = warm.waiting_since;
+        warm.finish(WarmEnd::StoppedForReload);
+        assert_eq!(warm.waiting_since, began, "the reload stop keeps the clock");
+
+        warm.publication += 1;
+        warm.open();
+        assert_eq!((warm.waiting_since, warm.replaced), (began, 1), "the next one continues it");
+        assert!(!warm.wait_exhausted(UNTIMED), "one stopped warm-up is still waited on");
+        warm.finish(WarmEnd::StoppedForReload);
+        warm.publication += 1;
+        warm.open();
+        assert!(warm.wait_exhausted(UNTIMED), "two reloads in a row end the wait");
+
+        warm.finish(WarmEnd::Ran(Duration::from_secs(1)));
+        assert_eq!((warm.waiting_since, warm.replaced), (None, 0), "a warm-up that ran ends it");
     }
 
     /// The advised pause follows the pace of the chunks done so far, within its bounds.
