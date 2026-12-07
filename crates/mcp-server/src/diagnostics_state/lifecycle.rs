@@ -1425,14 +1425,13 @@ impl DiagnosticsState {
 
     /// Mark the publication served now warm: a `references` call warmed every file of it
     /// inside its read. Called from that read, so no publication can come between. The call
-    /// has its answer, so a wait that no warm-up carries on ends here; a warm-up in flight
-    /// ends its own at its next chunk.
+    /// has its answer, so the wait ends here, a warm-up in flight or not: that warm-up keeps
+    /// its own flag until its next chunk, and a publication before then would otherwise carry
+    /// a wait that is over, exhausted perhaps, into the warm-up it opens.
     pub(crate) fn note_name_indexes_warm(&self) {
         let mut warm = lock_recover(&self.name_warm);
         warm.warmed = Some(warm.publication);
-        if warm.since.is_none() {
-            warm.end_wait();
-        }
+        warm.end_wait();
     }
 
     /// While a background name-index warm-up runs over a ready resident, or a full reload
@@ -2747,6 +2746,31 @@ mod tests {
 
         drop(OpenedNameWarm { state: state.clone(), epoch, cancel: Some(cancel) });
         assert!(lock_recover(&state.name_warm).since.is_none(), "the dropped one lowered it");
+    }
+
+    /// A call that warmed the indexes itself ends the wait it was part of, even with a warm-up
+    /// still in flight: a publication before that warm-up's next chunk would otherwise carry
+    /// an exhausted wait into the warm-up it opens, and the first call over it would warm
+    /// in-call for the whole of it.
+    #[test]
+    fn a_call_that_warmed_the_indexes_itself_ends_the_wait() {
+        let state = DiagnosticsState::for_workspace(std::env::temp_dir());
+        let _ = state.begin_name_warm_for_test();
+        lock_recover(&state.name_warm).replaced = MAX_REPLACED_WARM_UPS;
+
+        state.note_name_indexes_warm();
+        let warm = lock_recover(&state.name_warm);
+        assert!(warm.since.is_some(), "the warm-up in flight keeps its own flag");
+        assert!(!warm.wait_exhausted(UNTIMED), "the wait it was part of is over");
+        drop(warm);
+
+        lock_recover(&state.name_warm).wanted = true;
+        let next = state.open_name_warm_for_publication(NAME_WARM_MIN_FILES);
+        assert!(next.is_some(), "the control: the next publication opens its warm-up");
+        let warm = lock_recover(&state.name_warm);
+        assert_eq!((warm.replaced, warm.wait_exhausted(UNTIMED)), (0, false), "a wait of its own");
+        drop(warm);
+        drop(next);
     }
 
     /// A publication after the shutdown opens no warm-up, however much `references` asked.
