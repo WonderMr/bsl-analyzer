@@ -1044,4 +1044,52 @@ mod tests {
             "a frozen owner's drifted read fails the task with the owner's refusal"
         );
     }
+
+    /// A task's caller waits for the answer, so a task body warms the name indexes itself
+    /// with a warm-up in flight, where a plain call would answer that warm-up's envelope: the
+    /// task completes with the work done, never with "come back later".
+    ///
+    /// The warm-up is a flag with no thread behind it, in flight for as long as the test
+    /// says. A real one over a small stand ends before the body starts, and the body would
+    /// warm the indexes itself whichever way the runner reads the resident.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_task_body_warms_the_name_indexes_through_a_warm_up_in_flight() {
+        use crate::diagnostics_state::test_support::{join_load, write_common_module};
+
+        fn warm(session: &ResidentSession) -> Result<CallToolResult, McpError> {
+            let held = session.warm_name_indexes_or_report().is_some();
+            Ok(CallToolResult::structured(serde_json::json!({ "held": held })))
+        }
+        fn retry() -> CallToolResult {
+            CallToolResult::structured(serde_json::json!({ "status": "loading" }))
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        write_common_module(
+            dir.path(),
+            "Сервер",
+            true,
+            "&НаСервере\nФункция Считать() Экспорт КонецФункции",
+        );
+        let diag = DiagnosticsState::for_workspace(dir.path().to_path_buf());
+        join_load(&diag);
+        let warming = diag.begin_name_warm_for_test();
+
+        let manager = TaskManager::new();
+        let (settled_tx, settled_rx) = tokio::sync::oneshot::channel();
+        let owner = diag.clone();
+        manager.spawn(TaskOptions::new(), move |ctx| {
+            Box::pin(async move {
+                let answer = run(owner, ctx, "probe", UNREACHABLE_DEADLINE, warm, retry).await;
+                let _ = settled_tx.send(answer.ok().map(|answer| answer.structured_content));
+                Ok(CallToolResult::success(vec![]))
+            })
+        });
+        let settled = settled_rx.await.expect("the task reports what it settled with");
+
+        let body = settled.flatten().expect("the task completes with its body's answer");
+        assert_eq!(body["held"], false, "a task body answered the envelope: {body}");
+        assert!(diag.name_indexes_warmed_for_test(), "the task warmed the indexes itself");
+        diag.end_name_warm_for_test(warming);
+    }
 }
