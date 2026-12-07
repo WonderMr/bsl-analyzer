@@ -655,9 +655,10 @@ impl DiagnosticsResident {
     /// chunks with a trim between them. The indexes are one query each over every
     /// workspace file, so a cold one would otherwise parse the whole workspace inside
     /// the request and keep every syntax tree until it answers; warmed this way, the
-    /// trees of a chunk go at its end and only the small per-file memos stay.
-    pub(crate) fn warm_name_indexes(&mut self, cancel: &RequestCancel) {
-        self.warm_per_file(cancel, |analysis, file_id| analysis.warm_name_indexes(&[file_id]));
+    /// trees of a chunk go at its end and only the small per-file memos stay. Reports
+    /// whether every file was warmed: `false` when `cancel` stopped it.
+    pub(crate) fn warm_name_indexes(&mut self, cancel: &RequestCancel) -> bool {
+        self.warm_per_file(cancel, |analysis, file_id| analysis.warm_name_indexes(&[file_id]))
     }
 
     /// One chunk of [`Self::warm_name_indexes`], for a warm-up that takes the resident
@@ -692,17 +693,19 @@ impl DiagnosticsResident {
     /// pool discipline is the sweep's: each job on its own db clone, registered with
     /// the request's cancellation, nested parallelism refused. A cancelled request
     /// returns without the trim: the trees it leaves go with the read's own trim.
+    /// Reports whether every chunk ran to its end.
     fn warm_per_file(
         &mut self,
         cancel: &RequestCancel,
         job: impl Fn(&Analysis, FileId) + Send + Sync,
-    ) {
+    ) -> bool {
         for chunk in plan_chunks(self.warm_plan_files(), SWEEP_CHUNK) {
             let ids: Vec<FileId> = chunk.iter().map(|(id, _)| *id).collect();
             if !self.warm_chunk(cancel, &ids, &job) {
-                return;
+                return false;
             }
         }
+        true
     }
 
     /// Every resident file with the key it is served under, by file id: what a warm-up plans
@@ -3007,9 +3010,12 @@ mod tests {
 mod trim_tests {
     use std::path::Path;
 
+    use super::super::lifecycle::lock_inner;
     use super::super::test_support::{
-        join_load, module_path, staged_designer_fixture, wait_ready, write, write_common_module,
+        join_load, module_path, staged_designer_fixture, wait_ready, wait_until, write,
+        write_common_module,
     };
+    use super::super::types::ReloadState;
     use super::super::{DiagnosticsState, ResidentOutcome, SweepOptions};
     use super::{Analysis, DiagnosticsResident, FileId};
     use crate::cancel::RequestCancel;
@@ -3221,6 +3227,17 @@ mod trim_tests {
         });
     }
 
+    /// Whether a plain `references` call over `state` answers the warm-up's envelope, asked
+    /// the way the call asks: inside a read, with the lifecycle that read's lock reports.
+    fn asks_and_holds(state: &DiagnosticsState) -> bool {
+        asks_as(state, false)
+    }
+
+    /// [`asks_and_holds`] for a call that runs as a task (`in_task`) or not.
+    fn asks_as(state: &DiagnosticsState, in_task: bool) -> bool {
+        ready(state.read_deciding(|_, _, lifecycle| state.name_warm_holds(in_task, lifecycle)))
+    }
+
     /// The eager launch, asked before the build: the warm-up runs after the publication
     /// without any `references` call, and every file's symbol tree and name set is memoised
     /// by the time it lowers its flag.
@@ -3265,13 +3282,13 @@ mod trim_tests {
         assert_eq!(name_index_memos(&state), (0, 0), "the control: published cold");
 
         let small = joined_state(dir.path());
-        assert!(!ready(small.read(|_, _| small.name_warm_holds(false))), "too small to wait on");
+        assert!(!asks_and_holds(&small), "too small to wait on");
 
-        let held = ready(state.read(|_, _| state.name_warm_holds(false)));
+        let held = asks_and_holds(&state);
 
         assert!(held, "the first call over a cold resident answers the warm-up's envelope");
         wait_for_name_indexes(&state, "the warm-up the call started memoises both halves");
-        assert!(!state.name_warm_holds(false), "over warm indexes the call answers itself");
+        assert!(!asks_and_holds(&state), "over warm indexes the call answers itself");
     }
 
     /// Once `references` has asked, a full reload's publication warms the resident it swaps
@@ -3283,13 +3300,13 @@ mod trim_tests {
         workspace_with_modules(dir.path());
         let state = joined_state(dir.path());
         state.warm_small_residents_for_test();
-        assert!(ready(state.read(|_, _| state.name_warm_holds(false))), "the ask starts one");
+        assert!(asks_and_holds(&state), "the ask starts one");
 
         state.kick_full_reload();
         wait_for_reload(&state);
 
         wait_for_name_indexes(&state, "the publication's own warm-up memoises both halves");
-        assert!(!state.name_warm_holds(false), "the swapped-in resident is warm");
+        assert!(!asks_and_holds(&state), "the swapped-in resident is warm");
     }
 
     /// An idle eviction says nobody is asking: the rebuild the next call starts warms
@@ -3300,7 +3317,7 @@ mod trim_tests {
         workspace_with_modules(dir.path());
         let mut state = joined_state(dir.path());
         state.warm_small_residents_for_test();
-        assert!(ready(state.read(|_, _| state.name_warm_holds(false))), "the ask starts one");
+        assert!(asks_and_holds(&state), "the ask starts one");
         wait_for_name_indexes(&state, "the first warm-up runs to its end");
 
         state.eviction_after = std::time::Duration::ZERO;
@@ -3310,7 +3327,7 @@ mod trim_tests {
 
         assert!(state.name_warm_report().is_none(), "the rebuild after the eviction warms nothing");
         assert_eq!(name_index_memos(&state), (0, 0), "the rebuilt resident is cold");
-        assert!(ready(state.read(|_, _| state.name_warm_holds(false))), "the next ask starts one");
+        assert!(asks_and_holds(&state), "the next ask starts one");
         wait_for_name_indexes(&state, "the warm-up the next ask started memoises both halves");
     }
 
@@ -3324,8 +3341,88 @@ mod trim_tests {
 
         state.shutdown();
 
-        assert!(!ready(state.read(|_, _| state.name_warm_holds(false))), "no envelope to wait on");
+        assert!(!asks_and_holds(&state), "no envelope to wait on");
         assert!(state.name_warm_report().is_none(), "and no warm-up was opened");
+    }
+
+    /// A warm-up that a full reload stops keeps a `references` call on the envelope for as
+    /// long as the reload runs, and opens nothing over the resident the reload replaces:
+    /// warming it inside the call would hold every reader for the rest of the warm-up, only
+    /// for the reload to throw the indexes away. A reload that ends without a publication
+    /// leaves the next call to open the warm-up again, and that one runs to its end.
+    #[test]
+    fn a_warm_up_stopped_by_a_reload_holds_the_call_until_the_reload_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        workspace_with_modules(dir.path());
+        let state = joined_state(dir.path());
+        state.warm_small_residents_for_test();
+        lock_inner(&state.inner).reload = ReloadState::Running;
+
+        assert!(asks_and_holds(&state), "the first ask opens a warm-up");
+        wait_until("the reload stops the warm-up", || {
+            if state.name_warm_stopped_for_reload_for_test() {
+                Ok(())
+            } else {
+                Err(state.name_warm_cancel_for_test().is_some())
+            }
+        });
+        assert!(asks_and_holds(&state), "the call waits for the reload");
+        assert!(state.name_warm_report().is_some(), "and answers the envelope of that wait");
+        assert!(state.name_warm_cancel_for_test().is_none(), "with no warm-up in flight");
+        assert_eq!(name_index_memos(&state), (0, 0), "nothing warmed the replaced resident");
+
+        lock_inner(&state.inner).reload = ReloadState::Idle;
+        assert!(state.name_warm_report().is_none(), "a reload that ended is no wait");
+        assert!(asks_and_holds(&state), "the next call opens the warm-up again");
+        wait_for_name_indexes(&state, "the warm-up opened again runs to its end");
+        assert!(!asks_and_holds(&state), "over warm indexes the call answers itself");
+    }
+
+    /// A full reload holds a `references` call only within the bound of the wait: a reload
+    /// that never ends would otherwise keep every call on the envelope. With no warm-up timed
+    /// yet, the bound is the time a build may run, and past it the call warms the indexes
+    /// itself, the resident the reload replaces included.
+    #[test]
+    fn a_reload_that_outlasts_the_wait_leaves_the_call_to_warm_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        workspace_with_modules(dir.path());
+        let state = joined_state(dir.path());
+        state.warm_small_residents_for_test();
+        lock_inner(&state.inner).reload = ReloadState::Running;
+
+        assert!(asks_and_holds(&state), "the first ask opens a warm-up");
+        wait_until("the reload stops the warm-up", || {
+            if state.name_warm_stopped_for_reload_for_test() {
+                Ok(())
+            } else {
+                Err(state.name_warm_cancel_for_test().is_some())
+            }
+        });
+        assert!(asks_and_holds(&state), "within the bound the call waits for the reload");
+        state.with_build_timeout_for_test(std::time::Duration::ZERO);
+        assert!(!asks_and_holds(&state), "past it the call warms the indexes itself");
+        lock_inner(&state.inner).reload = ReloadState::Idle;
+    }
+
+    /// A `references` call that warmed the indexes inside its read marks its publication
+    /// warm, so neither a later call nor an eager ask opens a warm-up over indexes that are
+    /// warm already: it would answer an envelope for nothing, and time a warm-up over memos.
+    #[test]
+    fn indexes_a_call_warmed_itself_open_no_warm_up() {
+        let dir = tempfile::tempdir().unwrap();
+        workspace_with_modules(dir.path());
+        let state = joined_state(dir.path());
+        state.warm_small_residents_for_test();
+
+        ready(state.read_mut(|resident, _| {
+            assert!(resident.warm_name_indexes(&RequestCancel::default()), "ran to its end");
+            state.note_name_indexes_warm();
+        }));
+
+        assert!(state.name_indexes_warmed_for_test(), "the publication is marked warm");
+        assert!(!asks_and_holds(&state), "a later call answers itself");
+        state.warm_name_indexes_eagerly();
+        assert!(state.name_warm_report().is_none(), "an eager ask opens no warm-up either");
     }
 
     /// A task's caller waits for the answer, so a task never holds for the envelope, even
@@ -3337,8 +3434,8 @@ mod trim_tests {
         let state = joined_state(dir.path());
         let running = state.begin_name_warm_for_test();
 
-        assert!(!state.name_warm_holds(true), "a task warms what is left itself");
-        assert!(state.name_warm_holds(false), "the control: a plain call holds");
+        assert!(!asks_as(&state, true), "a task warms what is left itself");
+        assert!(asks_and_holds(&state), "the control: a plain call holds");
         state.end_name_warm_for_test(running);
     }
 

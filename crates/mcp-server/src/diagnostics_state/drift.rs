@@ -2144,6 +2144,37 @@ mod tests {
         });
     }
 
+    /// A decision taken inside a read sees the full reload that the read's own drift poll
+    /// started: the lifecycle is read under the resident lock, after the poll. A state read
+    /// before the read would still say that no reload runs, and `references` would warm the
+    /// resident the reload is about to replace.
+    #[test]
+    fn a_deciding_read_sees_the_reload_its_own_drift_poll_started() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        sample_workspace(root);
+        write(root, "bsl-analyzer.toml", "[diagnostics.parameters]\nTypo = false\n");
+
+        let mut state = DiagnosticsState::for_workspace(root.to_path_buf());
+        state.drift_interval = Duration::from_millis(0); // scan every read
+        state.ensure_loading();
+        wait_ready(&state);
+        let gate = state.arm_reload_gate_for_test();
+
+        let quiet = state.read_deciding(|_, _, lifecycle| lifecycle.reload_running);
+        assert!(matches!(quiet, ResidentOutcome::Ready(false, _)), "the control: no reload");
+
+        edit_moving_mtime(&root.join("bsl-analyzer.toml"), || {
+            write(root, "bsl-analyzer.toml", "[diagnostics.parameters]\nTypo = true\n")
+        });
+        let decided = state.read_deciding(|_, _, lifecycle| lifecycle.reload_running);
+        gate.release();
+        assert!(
+            matches!(decided, ResidentOutcome::Ready(true, _)),
+            "the read's drift poll started a reload, and the decision in it sees that reload"
+        );
+    }
+
     /// A disabled handle never loads and reads degrade to `Disabled`.
     #[test]
     fn disabled_handle_does_not_load() {

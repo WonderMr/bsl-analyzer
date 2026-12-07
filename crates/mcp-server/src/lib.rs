@@ -2748,32 +2748,12 @@ impl McpServer {
             "references",
             ct,
             move |session| {
-                // Before the read that folds them: the name indexes' per-file halves,
-                // warmed in chunks with a trim between, so a cold index is built from
-                // memos instead of holding every workspace file's syntax tree at once.
-                //
-                // Unless the background warm-up is building them, or this call starts it:
-                // the call then answers its envelope instead of running the warm-up inside
-                // the call, minutes on a large configuration. The decision is taken in the
-                // read that would warm, so a publication cannot open a warm-up between the
-                // two and leave this call running all of it under one hold.
-                let cancel = std::sync::Arc::clone(session.cancel());
-                let warm_or_hold = || {
-                    session.read_fanout(|resident, _| {
-                        if session.name_warm_holds() {
-                            return false;
-                        }
-                        resident.warm_name_indexes(&cancel);
-                        true
-                    })
-                };
-                if matches!(warm_or_hold(), ResidentOutcome::Ready(false, _)) {
-                    if let Some(report) = session.name_warm_report() {
-                        return Ok(tools::references::warming(&report));
-                    }
-                    // The warm-up ended between the decision and its report: decide again.
-                    let _ = warm_or_hold();
+                // Before the read that folds them, the name indexes are warmed, or the call
+                // answers the background warm-up's envelope instead of warming them itself.
+                if let Some(report) = session.warm_name_indexes_or_report() {
+                    return Ok(tools::references::warming(&report));
                 }
+                let cancel = std::sync::Arc::clone(session.cancel());
                 graph.read_optional(|snapshot| {
                     let graph_source = graph_name_source(&graph, snapshot);
 
@@ -6744,10 +6724,26 @@ mod reference_name_warm_up {
 
     const DECLARED: &str = "Сервер.Считать";
 
+    /// Server modules beside the sample that make a background warm-up take two chunks.
+    const SECOND_CHUNK: usize = 70;
+
+    const EMPTY_MODULE: &str = "Процедура Пусто()\nКонецПроцедуры";
+
+    /// How long a test waits on a warm-up thread it parked or released.
+    const PARK_BUDGET: std::time::Duration = std::time::Duration::from_secs(60);
+
     fn stand() -> (tempfile::TempDir, McpServer, DiagnosticsState) {
+        stand_with(0)
+    }
+
+    /// The sample workspace with `extra` more server modules beside it.
+    fn stand_with(extra: usize) -> (tempfile::TempDir, McpServer, DiagnosticsState) {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         crate::graph::test_support::sample_workspace(root);
+        for i in 0..extra {
+            test_support::write_common_module(root, &format!("Модуль{i}"), true, EMPTY_MODULE);
+        }
         std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
         let cache = crate::cache::WorkspaceCacheLayout::for_workspace(root);
         let state = SharedState::workspace_with_cache(root.to_path_buf(), cache).unwrap();
@@ -6767,6 +6763,17 @@ mod reference_name_warm_up {
             }
             _ => panic!("a caller that declared no task extension is answered inline"),
         }
+    }
+
+    /// What a plain `references` call for [`DECLARED`] answers.
+    async fn references_answer(server: &McpServer) -> serde_json::Value {
+        let params = references_params(DECLARED);
+        let answer = server.references(params, token(), tasks::TaskCapable(false)).await;
+        inline(answer.expect("references answers, the envelope included"))
+    }
+
+    fn wait_for(what: &str, done: impl Fn() -> bool) {
+        test_support::wait_until(what, || done().then_some(()).ok_or("not yet"));
     }
 
     fn references_params(symbol: &str) -> Parameters<ReferencesParams> {
@@ -6859,6 +6866,128 @@ mod reference_name_warm_up {
             assert_ne!(body["status"], "loading", "a cancelled call got the envelope: {body}");
         }
         diag.end_name_warm_for_test(warming);
+        server.shutdown();
+    }
+
+    /// The first call over a cold resident starts a real warm-up and answers its envelope; a
+    /// reader is served while that warm-up stands between two of its chunks; once it has run
+    /// to its end, `references` answers.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn references_answers_once_the_warm_up_it_started_has_run() {
+        let _walk_serial = crate::walk_probe::WALK_GATE.lock().await;
+        let (_dir, server, diag) = stand_with(SECOND_CHUNK);
+        diag.warm_small_residents_for_test();
+        let (parked_tx, parked_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let second_chunk = diag.clone();
+        diag.set_name_warm_chunk_probe(move || {
+            second_chunk.set_name_warm_chunk_probe(move || {
+                let _ = parked_tx.send(());
+                let _ = release_rx.recv_timeout(PARK_BUDGET);
+            });
+        });
+
+        let started = references_answer(&server).await;
+        assert_eq!(started["status"], "loading", "the call started the warm-up: {started}");
+        assert_eq!(started["phase"], tools::references::NAME_INDEXES_PHASE, "{started}");
+        parked_rx.recv_timeout(PARK_BUDGET).expect("the warm-up reaches its second chunk");
+
+        let card = inline(
+            server
+                .symbol_info(symbol_params(DECLARED), token(), tasks::TaskCapable(false))
+                .await
+                .expect("symbol_info reads the resident between two chunks of the warm-up"),
+        );
+        assert_eq!(card["status"], "ok", "a reader is served between two chunks: {card}");
+        let waiting = references_answer(&server).await;
+        assert_eq!(waiting["status"], "loading", "the warm-up is still running: {waiting}");
+        assert_eq!(waiting["progress"]["chunks_done"], 1, "one chunk warmed: {waiting}");
+
+        release_tx.send(()).expect("the parked warm-up waits for its release");
+        wait_for("the warm-up runs to its end", || diag.name_indexes_warmed_for_test());
+        let answered = references_answer(&server).await;
+        assert_eq!(answered["outcome"], "resolved", "{answered}");
+        server.shutdown();
+    }
+
+    /// While a full reload builds the resident that replaces the one served, `references`
+    /// answers the envelope instead of warming the replaced resident inside the call, which
+    /// would hold every reader for the rest of the warm-up only for the reload to discard it.
+    /// The reload's publication warms the new resident, and then `references` answers.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn references_waits_out_a_full_reload_instead_of_warming_the_replaced_resident() {
+        let _walk_serial = crate::walk_probe::WALK_GATE.lock().await;
+        let (_dir, server, diag) = stand();
+        diag.warm_small_residents_for_test();
+        let gate = diag.arm_reload_gate_for_test();
+        diag.kick_full_reload_for_test();
+        gate.wait_until_held(1, "the reload reaches its swap");
+
+        let started = references_answer(&server).await;
+        assert_eq!(started["status"], "loading", "the call started the warm-up: {started}");
+        wait_for("the reload stops the warm-up", || diag.name_warm_stopped_for_reload_for_test());
+        let waiting = references_answer(&server).await;
+        assert_eq!(waiting["status"], "loading", "the call waits for the reload: {waiting}");
+        assert_eq!(waiting["state"], "ready", "the replaced resident still serves: {waiting}");
+        assert!(!diag.name_indexes_warmed_for_test(), "nothing warmed the replaced resident");
+
+        gate.release();
+        wait_for("the reload's publication is warmed", || {
+            !diag.reload_running_for_test() && diag.name_indexes_warmed_for_test()
+        });
+        let answered = references_answer(&server).await;
+        assert_eq!(answered["outcome"], "resolved", "{answered}");
+        server.shutdown();
+    }
+
+    /// The warm-up a call held for can end before its report: the call decides again, and
+    /// answers the envelope of the warm-up a publication opened under it in the meantime.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_call_whose_warm_up_ended_under_it_answers_the_next_one() {
+        let _walk_serial = crate::walk_probe::WALK_GATE.lock().await;
+        let (_dir, server, diag) = stand();
+        let first = diag.begin_name_warm_for_test();
+        let second = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let (ends, opened) = (diag.clone(), std::sync::Arc::clone(&second));
+        diag.set_name_warm_report_probe(move || {
+            ends.end_name_warm_for_test(first);
+            let opens = ends.clone();
+            ends.set_name_warm_decision_probe(move || {
+                *opened.lock().unwrap() = Some(opens.begin_name_warm_for_test());
+            });
+        });
+
+        let held = references_answer(&server).await;
+
+        assert_eq!(held["status"], "loading", "the second decision's envelope: {held}");
+        let second = second.lock().unwrap().take().expect("a second warm-up was opened");
+        diag.end_name_warm_for_test(second);
+        server.shutdown();
+    }
+
+    /// When the warm-up the second decision held for ends under the call as well, the call
+    /// warms the name indexes itself before the read that folds them, rather than fold them
+    /// cold over every file's syntax tree, and marks them warm.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_call_whose_warm_ups_both_ended_under_it_warms_the_indexes_itself() {
+        let _walk_serial = crate::walk_probe::WALK_GATE.lock().await;
+        let (_dir, server, diag) = stand();
+        let first = diag.begin_name_warm_for_test();
+        let ends = diag.clone();
+        diag.set_name_warm_report_probe(move || {
+            ends.end_name_warm_for_test(first);
+            let opens = ends.clone();
+            ends.set_name_warm_decision_probe(move || {
+                let second = opens.begin_name_warm_for_test();
+                let last = opens.clone();
+                opens.set_name_warm_report_probe(move || last.end_name_warm_for_test(second));
+            });
+        });
+
+        let answered = references_answer(&server).await;
+
+        assert_eq!(answered["outcome"], "resolved", "{answered}");
+        assert!(diag.name_indexes_warmed_for_test(), "the call warmed the indexes itself");
         server.shutdown();
     }
 }

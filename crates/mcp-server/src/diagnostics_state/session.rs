@@ -162,6 +162,19 @@ impl ResidentSession {
         self.diag.read_mut(|resident, generation| f(resident, generation))
     }
 
+    /// [`Self::read_fanout`] for a read that decides on the lifecycle as well: `f` also gets
+    /// what the resident lock says about it, read in the same hold
+    /// ([`DiagnosticsState::read_deciding`]).
+    fn read_fanout_deciding<T>(
+        &self,
+        f: impl FnOnce(&mut DiagnosticsResident, super::lifecycle::ReadLifecycle) -> T,
+    ) -> ResidentOutcome<T> {
+        if self.cancel.is_cancelled() {
+            std::panic::resume_unwind(Box::new(salsa::Cancelled::Local));
+        }
+        self.diag.read_deciding(|resident, _, lifecycle| f(resident, lifecycle))
+    }
+
     /// A read on an EMPTY database this request owns, for the answer a tool still
     /// serves when the resident is not there to answer it — the platform surface is in
     /// every handle, resident or not.
@@ -272,11 +285,52 @@ impl ResidentSession {
         self.diag.status_report()
     }
 
-    /// Whether this `references` call answers the name-index warm-up's envelope instead of
-    /// warming the indexes itself ([`DiagnosticsState::name_warm_holds`]). Asked inside the
-    /// read that would warm them; a task never holds, since its caller waits for the answer.
-    pub(crate) fn name_warm_holds(&self) -> bool {
-        self.diag.name_warm_holds(self.in_task)
+    /// Warm the name indexes `references` folds before the read that folds them, or answer
+    /// the background warm-up's envelope instead: `Some` is the envelope.
+    ///
+    /// Warmed per file in chunks with a trim between, so a cold index is built from memos
+    /// instead of holding every workspace file's syntax tree at once. Unless the background
+    /// warm-up is building them, or this call starts it ([`DiagnosticsState::name_warm_holds`];
+    /// a task never holds, since its caller waits for the answer): the call then answers the
+    /// envelope instead of running the warm-up inside the call, minutes on a large
+    /// configuration. The decision is taken in the read that would warm, so a publication
+    /// cannot open a warm-up between the two and leave this call running all of it under one
+    /// hold.
+    ///
+    /// The warm-up a decision held for can end before its report is taken. The call then
+    /// decides again and answers the envelope of the warm-up that decision holds for; should
+    /// that one end too, it warms the indexes itself rather than fold them cold.
+    pub(crate) fn warm_name_indexes_or_report(&self) -> Option<super::lifecycle::NameWarmReport> {
+        const DECISIONS: usize = 2;
+        for _ in 0..DECISIONS {
+            #[cfg(test)]
+            self.diag.fire_name_warm_decision_probe();
+            let held = self.read_fanout_deciding(|resident, lifecycle| {
+                if self.diag.name_warm_holds(self.in_task, lifecycle) {
+                    return true;
+                }
+                self.warm_name_indexes(resident);
+                false
+            });
+            if !matches!(held, ResidentOutcome::Ready(true, _)) {
+                return None;
+            }
+            if let Some(report) = self.name_warm_report() {
+                return Some(report);
+            }
+        }
+        // The outcome is the read that folds the indexes next: it reports the resident's own
+        // state, whatever this one met.
+        let _ = self.read_fanout(|resident, _| self.warm_name_indexes(resident));
+        None
+    }
+
+    /// Warm every file's name-index halves inside this read. A warm-up that ran to its end
+    /// marks the publication warm: inside the read no publication can replace it.
+    fn warm_name_indexes(&self, resident: &mut DiagnosticsResident) {
+        if resident.warm_name_indexes(&self.cancel) {
+            self.diag.note_name_indexes_warm();
+        }
     }
 
     /// What the `references` envelope says while the background name-index warm-up runs
@@ -284,7 +338,9 @@ impl ResidentSession {
     ///
     /// A cancelled request unwinds here, as it does at a read: the envelope is an answer,
     /// and a cancelled call is never handed one.
-    pub(crate) fn name_warm_report(&self) -> Option<super::lifecycle::NameWarmReport> {
+    fn name_warm_report(&self) -> Option<super::lifecycle::NameWarmReport> {
+        #[cfg(test)]
+        self.diag.fire_name_warm_report_probe();
         if self.cancel.is_cancelled() {
             std::panic::resume_unwind(Box::new(salsa::Cancelled::Local));
         }
